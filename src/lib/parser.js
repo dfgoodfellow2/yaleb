@@ -251,8 +251,8 @@ export function buildLinkResolver(files, vaultRoot = null) {
     }
 
     // Secondary, hyphen-collapsed index: filenames carry hyphens, prose links
-    // carry spaces (and sometimes both: "Goodfellow Class - Unit 1" vs
-    // goodfellow-class-unit-1.md). Every run of whitespace and/or hyphens
+    // carry spaces (and sometimes both: "Example Class - Unit 1" vs
+    // example-class-unit-1.md). Every run of whitespace and/or hyphens
     // collapses to one hyphen, and the key is registered UNCONDITIONALLY --
     // gating it on `hyphenKey !== key` would leave a hyphen-named file
     // (allele-frequency.md) absent from the fallback index entirely.

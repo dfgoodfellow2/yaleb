@@ -11,12 +11,17 @@ module records exposing ()
 # Engine `plain` (ruling D4, amended §2): `engine: go.sqlite plain` is the
 # owner's opt-out of whole-blob sealing, while `records.owner_note` is
 # `Secret<String>?` and rides a fields-only AEAD envelope. Consequently the
-# child MUST be started in fields-only mode at RUN time:
-#   BELAY_DB_SEAL=plain BELAY_DB_SEAL_KEY=$(cat data/db.key)
-# delivered from the unlocked secrets store (setup prerequisite:
-# `belay secrets init` once). A keyless plain child with a Secret field is
-# refused at declare, fail-closed. `owner_note` is write-only by design:
-# the guarded print of it renders `secret(Records.owner_note)` (no-echo), and
+# child MUST be started in fields-only mode at RUN time: the `belay run` door
+# unlocks `.belay-secrets` (interactive passphrase prompt or
+# `--secrets-key-file`), resolves the `db.key` secret from that store (auto-
+# generated on first sealed use), and delivers `BELAY_DB_SEAL=plain` plus
+# `BELAY_DB_SEAL_KEY=<key>` to the child environment automatically. There is
+# no raw key file to cat and nothing to export in the shell; provisioning the
+# store once with `belay secrets init` is the setup prerequisite, and a
+# missing or locked store refuses with E_SECRET_MISSING. A keyless plain child
+# with a Secret field is refused at declare, fail-closed. `owner_note` is
+# write-only by design: the guarded print of it renders
+# `secret(Records.owner_note)` (no-echo), and
 # no query route returns its content.
 #
 # CONSUMER ARC (I1-I6, FULL ARC COMPLETE — belay main @ 13ce857b;

@@ -1,10 +1,14 @@
 {
   "brain_root": "/path/to/your/notes",
-  "program": "backend/records.belay",
+  "program": "/path/to/yaleb/backend/records.belay",
   "db_path": "data/index.db",
   "ingest_jsonl": "data/records.jsonl",
+  "synonyms_file": "/path/to/yaleb/synonyms.json",
+  "findings_file": "personal/systems/findings.md",
   "index_surfaces": [],
-  "synonyms_file": "synonyms.json",
   "belay_bin": "belay",
-  "belay_db_bin": "belay-db"
+  "belay_db_bin": "belay-db",
+  "belay_repo": null,
+  "gojson_bin": null,
+  "belay_secrets_key_file": null
 }
