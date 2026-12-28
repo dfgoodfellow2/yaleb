@@ -1,0 +1,632 @@
+module records exposing ()
+
+# Purpose: the Belay backend for `yaleb` (v1).
+# Spec pointer: docs/design-v1.md §2 (ratified 2026-12-25). Field spellings
+# are copied verbatim from §2.
+#
+# No runloop (ruling D6): the vault is the log and the derived db is a pure
+# projection of it. There is no ingest stream, so this program is one-shot
+# routes plus one ingest fn, never a runloop.
+#
+# Engine `plain` (ruling D4, amended §2): `engine: go.sqlite plain` is the
+# owner's opt-out of whole-blob sealing, while `records.owner_note` is
+# `Secret<String>?` and rides a fields-only AEAD envelope. Consequently the
+# child MUST be started in fields-only mode at RUN time:
+#   BELAY_DB_SEAL=plain BELAY_DB_SEAL_KEY=$(cat data/db.key)
+# delivered from the unlocked secrets store (setup prerequisite:
+# `belay secrets init` once). A keyless plain child with a Secret field is
+# refused at declare, fail-closed. `owner_note` is write-only by design:
+# the guarded print of it renders `secret(Records.owner_note)` (no-echo), and
+# no query route returns its content.
+#
+# CONSUMER ARC (I1-I6, FULL ARC COMPLETE — belay main @ 13ce857b;
+# design-consumer-feedback.md §13; docs/DUAL-COMPARE.md). This backend adopts
+# I1's bulk keyed upsert, I2's tainted `contains_fold` predicate, and I3's
+# String-valued `max_by` grouped extreme. The rebuild order follows the
+# documented dual-compare house pattern: pre-ingest drift check → bulk keyed
+# ingest → post-ingest convergence compare (a correct REPLACE-all-fields
+# upsert is idempotent, so drift must be detected BEFORE ingest).
+#
+# INGEST (M4.3 — consumer-arc I1-I3 collection form; R14 body-file transport,
+# belay main @ af584f4). `build` uses the three per-table batch routes below
+# (`POST /ingest/records`, `/ingest/links`, `/ingest/sessions`): each takes the
+# WHOLE JSONL stream as a JSON array of record strings (`{"records":["…","…"]}`)
+# delivered by `belay run --route ... --body-file <path>`, maps each line
+# through the trusted `go.json` foreign + the table's `map_*` constructor in
+# one comprehension, and writes the whole table with ONE `db.upsert_for(p,
+# <list>)` — the collection form rides the child's chunked per-call transaction
+# (1 MiB frames, all-or-nothing per call), so a rebuild is a few route calls
+# per table instead of one per record. The per-record `POST /ingest` route
+# BELOW stays for single-record tests only; `build` does NOT use it.
+#
+#   CONTRACT (the CLI is a separate lane; read-only here): the CLI sends the
+#   stream content as a JSON array body. Two honest bounds shape the sending:
+#   (a) the `body` binder / run-door `serveMaxJSONBytes` caps ONE request at
+#       1 MiB and 1024 array elements (T-1, GRAMMAR.md), and (b) records are
+#       data, so the stream rides the BODY, never a `--param` (argv-bound).
+#   The CLI chunks the stream into <=1 MiB / <=1024-record body files; each
+#   batch is still one all-or-nothing upsert call. NOTE the taint seam:
+#   `records` arrives as `List<Tainted<String>>` because the body binder
+#   admits JSON strings at that flow boundary; `go.json` validates each into a
+#   clean typed row.
+#   R14 (`belay run --body-file <path>`, recorded 2026-12-27): the body rides
+#   one file-fed call, read whole and capped at serveMaxJSONBytes = 1 MiB,
+#   mutually exclusive with `--json-body`. The argv-era 128 KiB E2BIG ceiling
+#   and its ~120 KiB client chunking are RETIRED; 1 MiB is the new boundary.
+#
+# FUEL. One route call that maps N records through `go.json` + `map_*` and
+#   bulk-upserts them consumes fuel in proportion to N (one foreign call +
+#   several eval steps per record, plus the comprehension walk). The measured
+#   per-record cost is ~2-4 steps, so the budget guidance is
+#   `--fuel $(( (N + 1) * 64 ))` (64 steps/record is safe headroom). Default
+#   fuel (100k) covers N <= ~1500; a larger batch must raise it (see the gate
+#   transcript for the measured ceiling).
+#
+# TOMBSTONES (M4.3 + record-surface §14 R13, landed belay main @ af584f4).
+#   `POST /purge/records`, `POST /purge/links`, `POST /purge/sessions` take a
+#   JSON array of natural keys the fresh extraction no longer contains and
+#   delete them symmetrically across all three tables (`POST /purge` stays as
+#   the Records alias). The drift model then treats "extra" as deletable
+#   rather than fatal (that semantic change is the CLI lane's).
+#   The key list is built IN-PROGRAM from the body (cleaning tainted keys with
+#   `.html()`, deduplicating via `set_from_list`, then intersecting with the
+#   keys the table actually holds — since R13's all-or-nothing bulk delete
+#   denies a call naming any absent key), and the DELETE is ONE
+#   `Table.scoped(p).delete_for_key(hits)` call per table: no Principal on the
+#   verb (the handle IS the derived scope), Write bit required, table binding
+#   resolves `key: String key` on every schema, runtime-built `List<K>`
+#   admitted by check/scope.go, one chunked per-call transaction.
+#   FUEL: the held-key set comes from one fused `sc.count_by(.key)` (Go-side
+#   grouping, O(1) fuel) and membership from `Map.contains` (R3a: O(n) CPU,
+#   O(1) fuel per key), so the intersect is O(rows + keys) fuel — near-
+#   baseline — instead of the former O(rows x keys) comprehension scan that
+#   cost ~20k steps per tombstone key (425 keys ≈ 8.5M steps live). The
+#   earlier per-key `delete(id)` loop, the quadratic intersect, and the
+#   "purge covers Records only" limitation are fully RETIRED.
+#
+# DEVIATION (ingest handoff, documented per launch context): the fs project-world
+# / foreign surface did not check-green cleanly without governed grants —
+# `world local` requires `--fs-real` (`grant --fs-real`) plus
+# `capability IdentityCapability: Identity`, `fs.read` yields a Result at run
+# that its declared signature types as String, and a sandboxed `foreign fs`
+# returns `Tainted<Unknown>` that cannot be mapped into clean row fields.
+# The collection-form upsert (consumer-arc I1) closed the per-record gap that
+# deviation caused; see the INGEST note above for the batch contract.
+#
+# TODO (owner approval — trust file `.belay-audit` created by owner):
+#   1. GRANTED (owner, .belay-audit): trusted go.sqlite hash e1337cf5e9d73d54e10d27a763546d0c2fc440de056e803d5a156807b64b2b81
+#      (audited `plain` + fields-only key delivery; declared here as
+#       `foreign trusted go.sqlite` with that exact grant so the child is hash-pinned).
+#   2. GRANTED (owner, .belay-audit): trusted go.json hash 73ce14d1941eb1b6630db10494ba9cd5057b517a047b506d02e26d180d814f15
+#      (declared here as `foreign trusted go.json`; needs --foreign mapping
+#       to a trusted binary to emit clean typed row fields).
+#   3. If the owner prefers the fs project-world handoff over batch ingest:
+#      add `grant --fs-real` to `.belay-policy` (or pass --fs-real with that
+#      grant) and declare a world with `fs_root: "./data"` plus
+#      `capability IdentityCapability: Identity` and `capability FsCapability:
+#      FsRead, FsWrite`.
+#
+# Determinism: no clock or random values in program logic; all dates are data
+# fields from the JSONL, maps render in sorted-key order, and every result is a
+# pure function of the scoped rows.
+
+# Roles and kind-bound scopes: Builder is the rebuild writer (admin sees all),
+# Reader serves the query lanes (org-scoped).
+role Builder
+role Reader
+
+scope BuilderRows(id: Int) for Builder kind admin
+scope ReaderRows(id: Int) for Reader kind org
+
+# Three tables on one child, single-field natural keys (canonical composites).
+rows Records {
+  key: String key
+  kind: String
+  topic: String
+  date: String
+  author: String
+  text: String
+  source_path: String
+  summary: String?
+  owner_note: Secret<String>?
+}
+
+rows Links {
+  key: String key
+  from_path: String
+  to_path: String
+  rel: String
+}
+
+rows Sessions {
+  key: String key
+  agent: String
+  date: String
+  summary: String
+  source_path: String
+}
+
+# The declared sqlite engine with the audited `plain` opt-out (see TODO 1).
+foreign trusted go.sqlite
+  (op: String) -> Row
+  engine: go.sqlite plain
+
+# The trusted JSON mapping seam for per-record ingest (see TODO 2).
+foreign trusted go.json
+  (raw: Tainted<String>) -> Row
+
+type StatusDigest {
+  records: Int
+  links: Int
+  sessions: Int
+  latest_date: String
+}
+
+type BriefDigest {
+  counts: Map<String, Int>
+  latest_by_topic: List<String>
+}
+
+type RelatedDigest {
+  links: List<String>
+  records: List<String>
+}
+
+# The batch ingest body: one JSON array of record strings (the full stream,
+# chunked by the CLI at the 1 MiB / 1024-element body caps). Each element is a
+# tainted string that `go.json` validates into a clean Row.
+body IngestBatch {
+  records: List<Tainted<String>>
+}
+
+# The tombstone body: one JSON array of natural keys to delete.
+body PurgeBatch {
+  keys: List<Tainted<String>>
+}
+
+# Per-record ingest mapping: map one normalized JSON record through go.json,
+# construct the declared row type from the Row's named fields (the typed
+# constructor tags the row with its table), and write with the raw keyed family
+# `db.upsert_for`. `upsert_for(p, row)` is insert-or-REPLACE-ALL-FIELDS by the
+# natural key — native-atomic in the child's single ON CONFLICT statement,
+# never the merge trap `update` carries (a nullable field dropped by the source
+# is dropped, not stale-persisted). The table resolves from the row's Table tag,
+# so the map_* constructor is what pins each record to its declared table.
+fn map_records(r: Row) -> Row
+{
+  when r.has(.summary) {
+    when r.has(.owner_note) {
+      Records(key: r.key, kind: r.kind, topic: r.topic, date: r.date, author: r.author, text: r.text, source_path: r.source_path, summary: r.summary, owner_note: r.owner_note)
+    } else {
+      Records(key: r.key, kind: r.kind, topic: r.topic, date: r.date, author: r.author, text: r.text, source_path: r.source_path, summary: r.summary)
+    }
+  } else {
+    when r.has(.owner_note) {
+      Records(key: r.key, kind: r.kind, topic: r.topic, date: r.date, author: r.author, text: r.text, source_path: r.source_path, owner_note: r.owner_note)
+    } else {
+      Records(key: r.key, kind: r.kind, topic: r.topic, date: r.date, author: r.author, text: r.text, source_path: r.source_path)
+    }
+  }
+}
+
+fn upsert_records(p: Principal<Builder, Write>, db: DbRead, r: Row) -> Result<Row, DbError>
+{
+  let rec = map_records(r)
+  db.upsert_for(p, rec)
+}
+
+fn map_links(r: Row) -> Row
+{
+  Links(key: r.key, from_path: r.from_path, to_path: r.to_path, rel: r.rel)
+}
+
+fn upsert_links(p: Principal<Builder, Write>, db: DbRead, r: Row) -> Result<Row, DbError>
+{
+  let rec = map_links(r)
+  db.upsert_for(p, rec)
+}
+
+fn map_sessions(r: Row) -> Result<Row, DbError>
+{
+  when r.has(.summary) {
+    Result.ok(Sessions(key: r.key, agent: r.agent, date: r.date, summary: r.summary, source_path: r.source_path))
+  } else {
+    Result.err(DbError.denied)
+  }
+}
+
+# The total batch form of the session mapping. `go.json` refuses a session
+# record that lacks the REQUIRED `summary` field (tools/gojson tableSchemas:
+# sessions.required includes "summary"), so `r.has(.summary)` is always true
+# here and the `else` is unreachable defensive-only. A comprehension needs a
+# total mapping (a mapping that can fail has no literal spot in
+# `[expr for x in xs]`), so the per-record `map_sessions` Result collapses to
+# this total form; the empty-string fallback never materializes because gojson
+# already refused the missing field.
+fn map_sessions_batch(r: Row) -> Row
+{
+  when r.has(.summary) {
+    Sessions(key: r.key, agent: r.agent, date: r.date, summary: r.summary, source_path: r.source_path)
+  } else {
+    Sessions(key: r.key, agent: r.agent, date: r.date, summary: "", source_path: r.source_path)
+  }
+}
+
+fn upsert_sessions(p: Principal<Builder, Write>, db: DbRead, r: Row) -> Result<Row, DbError>
+{
+  let mapped = map_sessions(r)
+  dispatch mapped on Result {
+    when ok(rec) { db.upsert_for(p, rec) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+# POST /ingest/records — Builder. ONE call per table (the batch form): the
+# whole records stream arrives as a JSON array body, each line maps through
+# go.json + map_records, and the list upserts in one `db.upsert_for(p, list)`.
+route POST /ingest/records
+  (p: Principal<Builder, Write>, db: DbRead)
+  body IngestBatch
+  -> Result<Int, DbError>
+{
+  let parsed: List<Row> = [go.json(line) for line in body.records]
+  let typed: List<Row> = [map_records(r) for r in parsed]
+  let up = db.upsert_for(p, typed)
+  dispatch up on Result {
+    when ok(rows) { Result.ok(rows.len()) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+route POST /ingest/links
+  (p: Principal<Builder, Write>, db: DbRead)
+  body IngestBatch
+  -> Result<Int, DbError>
+{
+  let parsed: List<Row> = [go.json(line) for line in body.records]
+  let typed: List<Row> = [map_links(r) for r in parsed]
+  let up = db.upsert_for(p, typed)
+  dispatch up on Result {
+    when ok(rows) { Result.ok(rows.len()) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+route POST /ingest/sessions
+  (p: Principal<Builder, Write>, db: DbRead)
+  body IngestBatch
+  -> Result<Int, DbError>
+{
+  let parsed: List<Row> = [go.json(line) for line in body.records]
+  let typed: List<Row> = [map_sessions_batch(r) for r in parsed]
+  let up = db.upsert_for(p, typed)
+  dispatch up on Result {
+    when ok(rows) { Result.ok(rows.len()) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+# POST /ingest — Builder. One normalized JSON record for one declared table
+# per one-shot call; unknown table fails closed as DbError.denied. RETAINED for
+# single-record tests only — `build` uses the three batch routes above.
+route POST /ingest
+  (p: Principal<Builder, Write>, db: DbRead, table: Tainted<String>, record: Tainted<String>) -> Result<Row, DbError>
+{
+  let t: String = table.html()
+  let is_records = is_equal(t, "records")
+  let is_links = is_equal(t, "links")
+  let is_sessions = is_equal(t, "sessions")
+  let r = go.json(record)
+  when is_records {
+    upsert_records(p, db, r)
+  } else when is_links {
+    upsert_links(p, db, r)
+  } else when is_sessions {
+    upsert_sessions(p, db, r)
+  } else {
+    Result.err(DbError.denied)
+  }
+}
+
+# GET /status — Reader. Per-table counts plus a last-build summary derived from
+# the data (latest record date; "none" on the empty set — no host clock).
+route GET /status
+  (p: Principal<Reader>, out: PrintCapability) -> StatusDigest
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  # owner_note is write-only: status prints no secret wrappers; statement-form when without else is a run-time trap on populated tables.
+  let dates: List<String> = [r.date for r in rows where is_positive(r.date.len())]
+  let m = dates.max()
+  let latest = dispatch m on Result {
+    when ok(d) { d }
+    when err(e) { "none" }
+  }
+  StatusDigest(records: rows.len(), links: Links.scoped(p).count(), sessions: Sessions.scoped(p).count(), latest_date: latest)
+}
+
+# GET /ask — Reader. Client-side kind/topic filters over the scoped Records
+# view; "*" is the wildcard. Filter first, then return matched rows.
+route GET /ask
+  (p: Principal<Reader>, kind: Tainted<String>, topic: Tainted<String>) -> List<Row>
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  [r for r in rows where (kind == "*" or r.kind == kind) and (topic == "*" or r.topic == topic)]
+}
+
+# GET /brief — Reader. Context-warmup digest: per-topic counts from the fused
+# group aggregate plus each topic's latest data date, both in ONE grouped pass
+# each (M4.3 — the consumer-arc I3 String extremes, FULL ARC COMPLETE). `max_by(.topic, .date)`
+# folds the Ordered domain over String byte-lexicographically, so ISO-8601
+# dates order chronologically and the String max IS "latest date per topic" —
+# one call, no sort+walk (the prior O(n log n) latest_runs walk is gone). An
+# all-undated topic's extreme is the empty string, rendered "none" (the digest's
+# prior semantics). Sorted keys throughout.
+fn latest_entry(k: String, latest: Map<String, String>) -> String
+{
+  let vres = latest.get(k)
+  let d = dispatch vres on Result {
+    when ok(v) { v }
+    when err(e) { "" }
+  }
+  let suffix = when is_equal(d, "") { "none" } else { d }
+  k ++ ":" ++ suffix
+}
+
+route GET /brief
+  (p: Principal<Reader>) -> BriefDigest
+{
+  let rec = Records.scoped(p)
+  let counts: Map<String, Int> = rec.count_by(.topic)
+  let latest: Map<String, String> = rec.max_by(.topic, .date)
+  let latest_by_topic: List<String> = [latest_entry(k, latest) for k in latest.keys()]
+  BriefDigest(counts: counts, latest_by_topic: latest_by_topic)
+}
+
+# GET /related — Reader. Links lookup by from_path (either endpoint), plus the
+# records whose source_path matches; canonical link keys in the result.
+route GET /related
+  (p: Principal<Reader>, from_path: Tainted<String>) -> RelatedDigest
+{
+  let links: List<Row> = Links.scoped(p).rows()
+  let recs: List<Row> = Records.scoped(p).rows()
+  let matched_links: List<String> = [l.from_path ++ "#" ++ l.to_path ++ "#" ++ l.rel for l in links where l.from_path == from_path or l.to_path == from_path]
+  let matched_recs: List<String> = [r.key for r in recs where r.source_path == from_path]
+  RelatedDigest(links: matched_links, records: matched_recs)
+}
+
+# GET /timeline — Reader. Date-ordered history for a topic: filtered records
+# plus sessions filed under the topic's source_path, sorted by the date field
+# (then key) as canonical "date|key" strings. The bounded counted loop prints
+# at most 10000 entries (fail-closed cap; pass --fuel for bulk scans).
+route GET /timeline
+  (p: Principal<Reader>, topic: Tainted<String>, out: PrintCapability) -> List<String>
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  let sessions: List<Row> = Sessions.scoped(p).rows()
+  let rec_entries: List<String> = [r.date ++ "|" ++ r.key for r in rows where r.topic == topic]
+  let sess_entries: List<String> = [s.date ++ "|" ++ s.key for s in sessions where s.source_path == topic]
+  let entries: List<String> = rec_entries.concat(sess_entries).sort()
+  for i in 0..min(entries.len(), 10000) at_most(10000) {
+    let e = entries.get(i)
+    dispatch e on Result {
+      when ok(v) { let _ = out.print(v) }
+      when err(err) { let _ = out.print(err) }
+    }
+  }
+  entries
+}
+
+# GET /search — Reader. Content search over the scoped Records view: a row
+# matches when `term` occurs in text, key, topic, or (when present) summary.
+# M4.3: the `.html().lower()` composition is replaced by the folded predicate
+# `contains_fold` (consumer-arc I2) — ASCII case-folding on BOTH needle and
+# haystack for one comparison, byte-exact after folding. The taint-predicate
+# property admits a `Tainted<String>` receiver AND/OR argument with an
+# untainted Bool result, so the term needs no `.html()` for matching; `.html()`
+# stays only where rendering requires it. NOTE: `contains_fold`'s tainted-
+# argument admission requires a KNOWN String receiver, and the opaque `Row`'s
+# fields type as `Unknown` — so each field is bound to a local `String` first
+# (the binding unifies the opaque field to its declared String type), then
+# `contains_fold(term)` matches the tainted term without an escape.
+#
+# Receipts (belay @ 13ce857b, consumer-arc I1-I6 FULL ARC COMPLETE,
+# docs/DUAL-COMPARE.md):
+#   - `String.contains_fold(String) -> Bool` (docs/BUILTINS.md:89; the folded
+#     predicate). ASCII case-folding (`mapASCII`) applied to BOTH needle and
+#     haystack for ONE comparison; non-ASCII bytes pass unchanged (an `Ä` never
+#     matches `ä`). It is byte-identical to the two-step `lower`-then-`contains`
+#     form wherever that form is checkable (docs/GRAMMAR.md:1064-1074).
+#   - The taint-predicate property (docs/GRAMMAR.md:1075-1085): the comparison
+#     predicate family (`contains`, `contains_fold`, `starts_with`, `ends_with`)
+#     admits a `Tainted<String>` receiver AND/OR argument; the `Bool` result
+#     carries no content, so no taint crosses the seam.
+#   - `r.has(.summary)` is a checker-proven when-condition citation, so the
+#     nullable summary match lives in a helper fn rather than a comprehension.
+# Belay has no optional-parameter syntax (`?` on a param is E_PARSE-1);
+# `out: PrintCapability` is always injected by `belay run --route` and is
+# unused here — the full hit list is returned, not printed.
+fn text_matches(r: Row, q: Tainted<String>) -> Bool
+{
+  let t: String = r.text
+  t.contains_fold(q)
+}
+
+fn key_matches(r: Row, q: Tainted<String>) -> Bool
+{
+  let k: String = r.key
+  k.contains_fold(q)
+}
+
+fn topic_matches(r: Row, q: Tainted<String>) -> Bool
+{
+  let t: String = r.topic
+  t.contains_fold(q)
+}
+
+fn summary_matches(r: Row, q: Tainted<String>) -> Bool
+{
+  when r.has(.summary) {
+    let s: String = r.summary
+    s.contains_fold(q)
+  } else {
+    false
+  }
+}
+
+route GET /search
+  (p: Principal<Reader>, term: Tainted<String>, out: PrintCapability) -> List<Row>
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  [r for r in rows where
+    text_matches(r, term) or
+    key_matches(r, term) or
+    topic_matches(r, term) or
+    summary_matches(r, term)]
+}
+
+# GET /topics — Reader. The discoverability digest (v1.2): per-kind and
+# per-topic record counts plus the link/session totals, so a consumer never has
+# to guess which kinds and topics exist before running ask/timeline/brief (the
+# second consumer's "empty ask/timeline" gap). `count_by(.field)` is the fused
+# group aggregate, Int-valued by construction (counts are Int), sorted keys —
+# one aggregate each over the scoped Records view; links/sessions are plain
+# per-table counts. All four numbers fit the default fuel budget (the same
+# single-pass walk shape as /brief, no sort needed).
+type TopicsDigest {
+  kinds: Map<String, Int>
+  topics: Map<String, Int>
+  links: Int
+  sessions: Int
+}
+
+route GET /topics
+  (p: Principal<Reader>) -> TopicsDigest
+{
+  let rec = Records.scoped(p)
+  TopicsDigest(
+    kinds: rec.count_by(.kind),
+    topics: rec.count_by(.topic),
+    links: Links.scoped(p).count(),
+    sessions: Sessions.scoped(p).count()
+  )
+}
+
+# Tombstone helpers (record-surface §14 R13, belay main @ af584f4). The key
+# list is built in-program from the body: clean each tainted key with `.html()`
+# and deduplicate with `set_from_list`, then intersect with the table's held
+# keys (`sc.count_by(.key)` is one fused Go-side grouped pass, O(1) fuel;
+# `Map.contains` is R3a O(1) fuel per lookup) so absent keys stay an
+# idempotent no-op — R13's bulk delete is all-or-nothing, so a call naming an
+# absent key would deny the whole batch. The DELETE itself is ONE
+# `delete_for_key(hits)` call on the table-scoped handle, with a runtime-built
+# `List<String>` (no Principal on the verb; the handle IS the derived scope).
+fn present_keys(held: Map<String, Int>, keys: List<String>) -> List<String>
+{
+  let wanted: Set<String> = set_from_list(keys)
+  [k for k in wanted.to_list() where held.contains(k)]
+}
+
+fn delete_records_keys(sc: DbTable<Records, BuilderRows, Write>, hits: List<String>) -> Result<Int, DbError>
+{
+  let del = sc.delete_for_key(hits)
+  dispatch del on Result {
+    when ok(u) { Result.ok(hits.len()) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+fn delete_links_keys(sc: DbTable<Links, BuilderRows, Write>, hits: List<String>) -> Result<Int, DbError>
+{
+  let del = sc.delete_for_key(hits)
+  dispatch del on Result {
+    when ok(u) { Result.ok(hits.len()) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+fn delete_sessions_keys(sc: DbTable<Sessions, BuilderRows, Write>, hits: List<String>) -> Result<Int, DbError>
+{
+  let del = sc.delete_for_key(hits)
+  dispatch del on Result {
+    when ok(u) { Result.ok(hits.len()) }
+    when err(e) { Result.err(e) }
+  }
+}
+
+# POST /purge/records — Builder. Records tombstones via ONE scoped keyed delete.
+route POST /purge/records
+  (p: Principal<Builder, Write>, db: DbRead)
+  body PurgeBatch
+  -> Result<Int, DbError>
+{
+  let sc = Records.scoped(p)
+  let held: Map<String, Int> = sc.count_by(.key)
+  let keys: List<String> = [raw.html() for raw in body.keys]
+  let hits: List<String> = present_keys(held, keys)
+  let has_hits = is_positive(hits.len())
+  let out: Result<Int, DbError> = when has_hits { delete_records_keys(sc, hits) } else { Result.ok(0) }
+  out
+}
+
+# POST /purge/links — Builder. Links tombstones via ONE scoped keyed delete.
+route POST /purge/links
+  (p: Principal<Builder, Write>, db: DbRead)
+  body PurgeBatch
+  -> Result<Int, DbError>
+{
+  let sc = Links.scoped(p)
+  let held: Map<String, Int> = sc.count_by(.key)
+  let keys: List<String> = [raw.html() for raw in body.keys]
+  let hits: List<String> = present_keys(held, keys)
+  let has_hits = is_positive(hits.len())
+  let out: Result<Int, DbError> = when has_hits { delete_links_keys(sc, hits) } else { Result.ok(0) }
+  out
+}
+
+# POST /purge/sessions — Builder. Sessions tombstones via ONE scoped keyed delete.
+route POST /purge/sessions
+  (p: Principal<Builder, Write>, db: DbRead)
+  body PurgeBatch
+  -> Result<Int, DbError>
+{
+  let sc = Sessions.scoped(p)
+  let held: Map<String, Int> = sc.count_by(.key)
+  let keys: List<String> = [raw.html() for raw in body.keys]
+  let hits: List<String> = present_keys(held, keys)
+  let has_hits = is_positive(hits.len())
+  let out: Result<Int, DbError> = when has_hits { delete_sessions_keys(sc, hits) } else { Result.ok(0) }
+  out
+}
+
+# POST /purge — Builder. Records alias retained for compatibility; the three
+# per-table routes above are the symmetric tombstone family.
+route POST /purge
+  (p: Principal<Builder, Write>, db: DbRead)
+  body PurgeBatch
+  -> Result<Int, DbError>
+{
+  let sc = Records.scoped(p)
+  let held: Map<String, Int> = sc.count_by(.key)
+  let keys: List<String> = [raw.html() for raw in body.keys]
+  let hits: List<String> = present_keys(held, keys)
+  let has_hits = is_positive(hits.len())
+  let out: Result<Int, DbError> = when has_hits { delete_records_keys(sc, hits) } else { Result.ok(0) }
+  out
+}
+
+# GET /links — Reader. Bulk read of the scoped Links view so the V-2 compare
+# can field-diff links by natural key and compute exact link tombstones (the
+# status-count-only check cannot name stale link keys to purge).
+route GET /links
+  (p: Principal<Reader>) -> List<Row>
+{
+  Links.scoped(p).rows()
+}
+
+# GET /sessions — Reader. Bulk read of the scoped Sessions view for the same
+# V-2 compare / exact session-tombstone purpose.
+route GET /sessions
+  (p: Principal<Reader>) -> List<Row>
+{
+  Sessions.scoped(p).rows()
+}

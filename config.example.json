@@ -1,0 +1,10 @@
+{
+  "brain_root": "/path/to/your/notes",
+  "program": "backend/records.belay",
+  "db_path": "data/index.db",
+  "ingest_jsonl": "data/records.jsonl",
+  "index_surfaces": [],
+  "synonyms_file": "synonyms.json",
+  "belay_bin": "belay",
+  "belay_db_bin": "belay-db"
+}

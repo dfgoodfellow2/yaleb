@@ -1,0 +1,23 @@
+{
+  "name": "yaleb",
+  "version": "1.0.0",
+  "description": "Verifiable, deterministic Markdown-vault index with a Belay backend",
+  "type": "module",
+  "main": "./src/index.js",
+  "bin": {
+    "yaleb": "./bin/yaleb.js"
+  },
+  "scripts": {
+    "start": "node ./bin/yaleb.js",
+    "test": "node --test tests/extract.test.js tests/searchlib.test.js tests/cli.test.js",
+    "test:extract": "node --test tests/extract.test.js",
+    "test:search": "node --test tests/searchlib.test.js",
+    "test:cli": "node --test tests/cli.test.js"
+  },
+  "keywords": ["markdown", "vault", "index", "search", "belay", "cli"],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}

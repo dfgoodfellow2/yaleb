@@ -1,0 +1,9 @@
+{
+  "brain_root": "./fixture",
+  "index_surfaces": [
+    {
+      "name": "belay",
+      "root": "./surface"
+    }
+  ]
+}

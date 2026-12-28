@@ -1,0 +1,679 @@
+// End-to-end + unit tests for the yaleb CLI.
+//
+// Layers:
+//   1. pure-function tests for the search/digest helpers (src/lib/searchlib.js,
+//      src/commands/yaleb.js)
+//   2. CLI tests that spawn `node bin/yaleb.js` with throwaway configs and the
+//      synthetic fixture vault under tests/golden/extract/fixture, exercising
+//      init, build dry-run sentinel + guard behavior, config resolution,
+//      staleness signaling, and the surface management commands.
+//
+// Every fixture is created by makeVault()/makeConfigDir() and removed by
+// t.after(), so a failed assertion never leaves a temp directory behind.
+// No personal vault, real index, or secrets store is ever touched.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { snippet, scoreRow, rankRows, asciiLower, PACKAGE_ROOT, VERSION } from "../src/commands/yaleb.js";
+import { asciiLower as libAsciiLower } from "../src/lib/searchlib.js";
+import { binaryAvailable, vaultFreshness } from "../src/commands/yaleb.js";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CLI_BIN = path.join(HERE, "..", "bin", "yaleb.js");
+const FIXTURE_ROOT = path.join(HERE, "golden", "extract", "fixture");
+const LEDGER_REL = "personal/systems/agent-findings.md";
+const TMP_BASE = "/tmp/opencode";
+
+// Run the CLI as a real child process so env handling, exit codes, and JSON
+// output are all covered. Never rejects: non-zero exits are returned as data.
+// `env` overrides individual variables on top of the inherited environment.
+function runCli(args, { env = {}, cwd = undefined } = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      "node",
+      [CLI_BIN, ...args],
+      { cwd, env: { ...process.env, ...env } },
+      (err, stdout, stderr) => {
+        resolve({
+          code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
+          stdout,
+          stderr,
+          error: err || null,
+        });
+      }
+    );
+  });
+}
+
+function parseJson(result, label) {
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    throw new Error(
+      `${label}: CLI did not emit parseable JSON\n` +
+        `exit=${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`
+    );
+  }
+}
+
+async function baseDir() {
+  try {
+    await fs.mkdir(TMP_BASE, { recursive: true });
+    return TMP_BASE;
+  } catch {
+    return os.tmpdir();
+  }
+}
+
+async function makeDir(t, prefix) {
+  const root = await fs.mkdtemp(path.join(await baseDir(), prefix));
+  t.after(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+// files: { "relative/path.md": "content" }; dirs: ["empty/directory", ...]
+async function makeVault(t, files = {}, dirs = []) {
+  const root = await makeDir(t, "yaleb-vault-");
+  for (const dir of dirs) await fs.mkdir(path.join(root, dir), { recursive: true });
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(root, rel);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, content, "utf8");
+  }
+  return root;
+}
+
+async function readConfig(configPath) {
+  return JSON.parse(await fs.readFile(configPath, "utf8"));
+}
+
+async function makeConfigDir(t, overrides = {}) {
+  const dir = await makeDir(t, "yaleb-cfg-");
+  const configPath = path.join(dir, "config.json");
+  const config = {
+    brain_root: FIXTURE_ROOT,
+    findings_file: path.join(FIXTURE_ROOT, LEDGER_REL),
+    program: path.join(PACKAGE_ROOT, "backend", "records.belay"),
+    db_path: "data/index.db",
+    ingest_jsonl: "data/records.jsonl",
+    index_surfaces: [],
+    synonyms_file: path.join(PACKAGE_ROOT, "synonyms.json"),
+    belay_bin: "belay",
+    belay_db_bin: "belay-db",
+    custom_key: "preserve-me",
+    ...overrides,
+  };
+  await fs.writeFile(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
+  return { dir, configPath, config };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure helper parity (no belay spawn)
+// ---------------------------------------------------------------------------
+
+test("yaleb snippet collapses newlines, trims, and clips at ~200 chars", () => {
+  assert.equal(snippet("single line"), "single line");
+  assert.equal(snippet("  padded  \n\n body  "), "padded body");
+  assert.equal(snippet("a\nb\nc"), "a b c");
+  assert.equal(snippet("x".repeat(250)), `${"x".repeat(200)}\u2026`);
+  assert.equal(snippet(""), "");
+  assert.equal(snippet(null), "");
+});
+
+test("yaleb scoreRow weights key > topic > summary > text", () => {
+  const q = "belay";
+  const keyHit = { key: "belay/index.md#note", topic: "x", text: "y" };
+  const topicHit = { key: "a.md#note", topic: "belay", text: "y" };
+  const summaryHit = { key: "a.md#note", topic: "x", summary: "belay", text: "y" };
+  const textHit = { key: "a.md#note", topic: "x", text: "mentions belay" };
+  assert.equal(scoreRow(keyHit, q), 4);
+  assert.equal(scoreRow(topicHit, q), 3);
+  assert.equal(scoreRow(summaryHit, q), 2);
+  assert.equal(scoreRow(textHit, q), 1);
+  // ASCII-only fold, mirroring Belay's String.lower.
+  assert.equal(scoreRow({ key: "BELAY/index.md", topic: "", text: "" }, q), 4);
+  assert.equal(scoreRow(textHit, ""), 0);
+});
+
+test("yaleb rankRows orders by field weight, then recency, then shorter key", () => {
+  const q = "belay";
+  const ranked = rankRows(
+    [
+      { key: "long-text-hit.md#a", topic: "x", date: "2026-12-20", text: "belay" },
+      { key: "k.md#b", topic: "belay", date: "", text: "" },
+      { key: "belay/index.md#c", topic: "x", date: "2026-12-01", text: "" },
+    ],
+    q
+  );
+  assert.deepEqual(ranked.map((r) => r.key), [
+    "belay/index.md#c",
+    "k.md#b",
+    "long-text-hit.md#a",
+  ]);
+
+  const dated = rankRows(
+    [
+      { key: "old.md#x", topic: "x", date: "2026-12-01", text: "belay" },
+      { key: "new.md#x", topic: "x", date: "2026-12-20", text: "belay" },
+    ],
+    q
+  );
+  assert.deepEqual(dated.map((r) => r.key), ["new.md#x", "old.md#x"]);
+
+  const shorted = rankRows(
+    [
+      { key: "a-longer-key.md#x", topic: "x", date: "2026-12-20", text: "belay" },
+      { key: "short.md#x", topic: "x", date: "2026-12-20", text: "belay" },
+    ],
+    q
+  );
+  assert.deepEqual(shorted.map((r) => r.key), ["short.md#x", "a-longer-key.md#x"]);
+});
+
+test("yaleb asciiLower folds A-Z only (non-ASCII passes through)", () => {
+  assert.equal(asciiLower("Vault-INDEX"), "vault-index");
+  assert.equal(asciiLower("Example note \u2014 seed"), "example note \u2014 seed");
+  assert.equal(asciiLower, libAsciiLower);
+  assert.equal(VERSION, "1.0.0");
+});
+
+// ---------------------------------------------------------------------------
+// 2. Help, version, and dispatch diagnostics
+// ---------------------------------------------------------------------------
+
+test("yaleb --help, help surface, --version, and unknown command", async (t) => {
+  const vault = await makeVault(t);
+  const help = await runCli(["--help"], { env: { BRAIN_ROOT: vault } });
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /yaleb <command>/);
+  assert.match(help.stdout, /init \[dir\]/);
+  assert.match(help.stdout, /surface <sub>/);
+
+  const version = await runCli(["--version"], { env: { BRAIN_ROOT: vault } });
+  assert.equal(version.code, 0, version.stderr);
+  assert.equal(version.stdout.trim(), `yaleb v${VERSION}`);
+
+  const surfaceHelp = await runCli(["help", "surface"], { env: { BRAIN_ROOT: vault } });
+  assert.equal(surfaceHelp.code, 0, surfaceHelp.stderr);
+  assert.match(surfaceHelp.stdout, /yaleb surface add \[dir\]/);
+
+  const detail = await runCli(["surface", "--help"], { env: { BRAIN_ROOT: vault } });
+  assert.equal(detail.code, 0, detail.stderr);
+  assert.equal(detail.stdout, surfaceHelp.stdout);
+
+  const unknown = await runCli(["bogus"], { env: { BRAIN_ROOT: vault } });
+  assert.notEqual(unknown.code, 0);
+  assert.match(unknown.stderr, /Unknown command: "bogus"/);
+});
+
+// ---------------------------------------------------------------------------
+// 3. yaleb init — onboarding writes config.json + data/
+// ---------------------------------------------------------------------------
+
+test("yaleb init creates config + data and points at the installed package", async (t) => {
+  const root = await makeDir(t, "yaleb-init-");
+  const target = path.join(root, "setup");
+  const result = await runCli(["init", target, "--json"]);
+  assert.equal(result.code, 0, `unexpected exit ${result.code}\n${result.stderr}`);
+  const report = parseJson(result, "init --json");
+  assert.equal(report.success, true);
+  assert.equal(report.config, path.join(target, "config.json"));
+  assert.equal(report.data_dir, path.join(target, "data"));
+  assert.equal(report.config_data.brain_root, target);
+  assert.equal(report.config_data.program, path.join(PACKAGE_ROOT, "backend", "records.belay"));
+  assert.equal(report.config_data.synonyms_file, path.join(PACKAGE_ROOT, "synonyms.json"));
+  assert.equal(report.config_data.belay_bin, "belay");
+  assert.equal(report.config_data.belay_db_bin, "belay-db");
+  assert.ok(Array.isArray(report.next_steps) && report.next_steps.length > 0);
+  assert.ok(report.secrets.includes("belay secrets init"));
+  assert.equal((await fs.stat(report.data_dir)).isDirectory(), true);
+  assert.deepEqual(await readConfig(report.config), report.config_data);
+});
+
+test("yaleb init honors --notes-dir / --data-dir and rejects extra positionals", async (t) => {
+  const root = await makeDir(t, "yaleb-init-opts-");
+  const target = path.join(root, "index");
+  const notes = path.join(root, "notes");
+  const data = path.join(root, "derived");
+  const result = await runCli(
+    ["init", target, "--notes-dir", notes, "--data-dir", data, "--json"]
+  );
+  assert.equal(result.code, 0, result.stderr);
+  const report = parseJson(result, "init with dirs");
+  assert.equal(report.config_data.brain_root, notes);
+  assert.equal(report.config_data.db_path, path.join(data, "index.db"));
+  assert.equal(report.config_data.ingest_jsonl, path.join(data, "records.jsonl"));
+  assert.equal((await fs.stat(data)).isDirectory(), true);
+
+  const bad = await runCli(["init", target, "extra"], { env: { BRAIN_ROOT: notes } });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /Usage: yaleb init/);
+});
+
+// ---------------------------------------------------------------------------
+// 4. yaleb build — pure dry-run sentinel + guard
+// ---------------------------------------------------------------------------
+
+// Pin: `yaleb build` without --apply is a dry-run whose only output is the
+// counts report, computed from the in-memory extract. The three JSONL streams
+// under data/ are --apply's ingest INPUT, so a dry-run must never write them:
+// overwriting them would clobber the next apply's input.
+test("yaleb build dry-run reports golden fixture counts and creates no JSONL streams", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const result = await runCli(["build", "--config", configPath, "--json"]);
+  assert.equal(result.code, 0, `unexpected exit ${result.code}\n${result.stderr}`);
+  const report = parseJson(result, "yaleb build (dry-run --json)");
+  assert.equal(report.applied, false);
+  assert.equal(
+    report.plan,
+    "dry-run: nothing written, nothing ingested (pass --apply to write + ingest + compare)"
+  );
+  assert.deepEqual(report.counts, { records: 23, links: 4, sessions: 1 });
+  assert.ok(report.jsonl.records.endsWith("data/records.jsonl"));
+  assert.ok(report.jsonl.links.endsWith("data/links.jsonl"));
+  assert.ok(report.jsonl.sessions.endsWith("data/sessions.jsonl"));
+  assert.deepEqual(
+    (await fs.readdir(path.dirname(configPath))).sort(),
+    ["config.json"],
+    "dry-run must write nothing under the config directory"
+  );
+});
+
+test("yaleb build sentinel: dry-run leaves streams byte-identical; --apply writes or fails cleanly", async (t) => {
+  const { dir, configPath } = await makeConfigDir(t);
+  const dataDir = path.join(dir, "data");
+  await fs.mkdir(dataDir, { recursive: true });
+  const sentinels = {
+    "records.jsonl": `SENTINEL-records\t${"r".repeat(64)}\n`,
+    "links.jsonl": `SENTINEL-links\t${"l".repeat(64)}\n`,
+    "sessions.jsonl": `SENTINEL-sessions\t${"s".repeat(64)}\n`,
+  };
+  const before = {};
+  for (const [name, content] of Object.entries(sentinels)) {
+    await fs.writeFile(path.join(dataDir, name), content, "utf8");
+    before[name] = Buffer.from(content, "utf8");
+  }
+
+  const dry = await runCli(["build", "--config", configPath, "--json"]);
+  assert.equal(dry.code, 0, `unexpected exit ${dry.code}\n${dry.stderr}`);
+  assert.equal(parseJson(dry, "dry-run").applied, false);
+  for (const name of Object.keys(sentinels)) {
+    assert.ok(
+      before[name].equals(await fs.readFile(path.join(dataDir, name))),
+      `dry-run modified data/${name} — a dry-run must leave the apply's ingest input byte-identical`
+    );
+  }
+
+  // Full apply against a real Belay runtime is optional: when belay-db is on
+  // PATH (or YALEB_TEST_BELAY_DB_BIN points to it), --apply must overwrite the
+  // sentinels with real JSONL and converge. Otherwise assert the fail-closed
+  // binary preflight leaves the sentinels untouched.
+  const dbBin = process.env.YALEB_TEST_BELAY_DB_BIN || "belay-db";
+  const haveRuntime = binaryAvailable("belay") && binaryAvailable(dbBin);
+  const applied = await runCli(["build", "--config", configPath, "--apply", "--json"]);
+  const report = parseJson(applied, "yaleb build --apply");
+
+  if (haveRuntime) {
+    assert.equal(applied.code, 0, `--apply failed\n${applied.stderr}\n${applied.stdout}`);
+    assert.equal(report.applied, true);
+    assert.deepEqual(report.ingested, report.counts, "all extracted rows were ingested");
+    assert.equal(report.purged, 0, "no tombstones on a fresh db");
+    assert.equal(report.convergence.verified, true);
+    assert.equal(report.convergence.clean, true);
+    assert.ok((await fs.readFile(path.join(dataDir, "index.db"))).length > 0, "db was written");
+    for (const name of Object.keys(sentinels)) {
+      const after = await fs.readFile(path.join(dataDir, name), "utf8");
+      assert.ok(!before[name].equals(Buffer.from(after)), `--apply did not overwrite data/${name}`);
+      assert.ok(!after.includes("SENTINEL-"));
+      for (const line of after.split("\n").filter((line) => line !== "")) {
+        assert.equal(typeof JSON.parse(line), "object", `invalid JSONL in data/${name}`);
+      }
+    }
+  } else {
+    assert.notEqual(applied.code, 0, "apply must fail loudly without belay-db");
+    assert.equal(report.success, false);
+    assert.equal(report.phase, "binaries");
+    for (const name of Object.keys(sentinels)) {
+      assert.ok(
+        before[name].equals(await fs.readFile(path.join(dataDir, name))),
+        `failed --apply touched data/${name}`
+      );
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Config resolution and argument guards
+// ---------------------------------------------------------------------------
+
+test("yaleb config resolution: YALEB_CONFIG, --config guard, and positional shape", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const viaEnv = await runCli(["build", "--json"], { env: { YALEB_CONFIG: configPath } });
+  assert.equal(viaEnv.code, 0, viaEnv.stderr);
+  assert.deepEqual(parseJson(viaEnv, "YALEB_CONFIG build").counts, { records: 23, links: 4, sessions: 1 });
+
+  const noConfig = await runCli(["status", "--json"], { env: { YALEB_CONFIG: "" } });
+  assert.notEqual(noConfig.code, 0);
+  assert.match(parseJson(noConfig, "no config").error, /No yaleb config/);
+
+  const missingValue = await runCli(["status", "--config"], { env: { YALEB_CONFIG: "" } });
+  assert.notEqual(missingValue.code, 0);
+  assert.match(missingValue.stderr, /--config needs a path/);
+
+  const badFuel = await runCli(["build", "--config", configPath, "--fuel", "abc", "--json"]);
+  assert.notEqual(badFuel.code, 0);
+  assert.match(parseJson(badFuel, "bad --fuel").error, /--fuel needs a positive integer/);
+
+  const badAsk = await runCli(["ask", "design", "--config", configPath, "--json"]);
+  assert.notEqual(badAsk.code, 0);
+  assert.match(parseJson(badAsk, "ask shape").error, /Two positionals in order: <kind> then <topic>/);
+
+  const badSearch = await runCli(["search", "--config", configPath, "--json"]);
+  assert.notEqual(badSearch.code, 0);
+  assert.match(parseJson(badSearch, "search shape").error, /Usage: yaleb search <term>/);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Staleness guard (operational freshness metadata, outside the index)
+// ---------------------------------------------------------------------------
+
+test("vaultFreshness flags a vault newer than data/last-build (pure function)", async (t) => {
+  const { dir } = await makeConfigDir(t);
+  const marker = path.join(dir, "data", "last-build");
+  await fs.mkdir(path.dirname(marker), { recursive: true });
+  const future = new Date(Date.now() + 60_000).toISOString();
+  await fs.writeFile(marker, `${future}\n`, "utf8");
+
+  const cfg = {
+    brainRoot: FIXTURE_ROOT,
+    dbPath: path.join(dir, "data", "index.db"),
+    findingsFile: LEDGER_REL,
+    indexSurfaces: [],
+  };
+  assert.equal(await vaultFreshness(cfg), null, "fresh vault after build marker");
+
+  await fs.writeFile(marker, "2000-01-01T00:00:00.000Z\n", "utf8");
+  const stale = await vaultFreshness(cfg);
+  assert.deepEqual(stale, {
+    stale: true,
+    built_at: "2000-01-01T00:00:00.000Z",
+    vault_changed_after_build: true,
+  });
+});
+
+test("yaleb query verb attaches stale descriptor on --json when vault changed", async (t) => {
+  const { dir, configPath } = await makeConfigDir(t);
+  const marker = path.join(dir, "data", "last-build");
+  await fs.mkdir(path.dirname(marker), { recursive: true });
+  await fs.writeFile(marker, "2000-01-01T00:00:00.000Z\n", "utf8");
+
+  const result = await runCli(["status", "--config", configPath, "--json"]);
+  const report = parseJson(result, "stale status --json");
+  assert.deepEqual(report.stale, {
+    stale: true,
+    built_at: "2000-01-01T00:00:00.000Z",
+    vault_changed_after_build: true,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. yaleb surface — explicit index_surfaces management (hermetic configs)
+// ---------------------------------------------------------------------------
+
+test("yaleb surface add with cwd defaults to the current working directory", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const work = await makeDir(t, "yaleb-cwd-surface-");
+  const vault = await makeVault(t);
+
+  const result = await runCli(["surface", "add", "--config", configPath], {
+    env: { BRAIN_ROOT: vault },
+    cwd: work,
+  });
+  assert.equal(result.code, 0, `unexpected exit ${result.code}\n${result.stderr}`);
+  assert.match(result.stdout, new RegExp(`Added surface '${path.basename(work)}'`));
+  assert.match(result.stdout, /run `yaleb build --config .* --apply` to index it/);
+
+  const cfg = await readConfig(configPath);
+  assert.deepEqual(cfg.index_surfaces, [{ name: path.basename(work), root: work }]);
+  assert.equal(cfg.custom_key, "preserve-me", "all other config content is preserved");
+});
+
+test("yaleb surface add is idempotent for an already-indexed resolved root", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const work = await makeDir(t, "yaleb-dedupe-surface-");
+  const vault = await makeVault(t);
+
+  const first = await runCli(["surface", "add", "--config", configPath, "--json"], {
+    env: { BRAIN_ROOT: vault },
+    cwd: work,
+  });
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(parseJson(first, "add --json").already_indexed, false);
+
+  const again = await runCli(
+    ["surface", "add", work, "--name", "different", "--config", configPath],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.equal(again.code, 0, `idempotent re-add failed: ${again.stderr}`);
+  assert.match(again.stdout, /already indexed as '[^']+'/);
+  assert.ok(again.stdout.includes(`already indexed as '${path.basename(work)}'`));
+  assert.equal((await readConfig(configPath)).index_surfaces.length, 1, "no duplicate entry");
+});
+
+test("yaleb surface add --name adds a second root and rejects name collisions", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const one = await makeDir(t, "yaleb-surface-one-");
+  const two = await makeDir(t, "yaleb-surface-two-");
+  const three = await makeDir(t, "yaleb-surface-three-");
+  const vault = await makeVault(t);
+
+  const added = await runCli(
+    ["surface", "add", one, "--name", "custom", "--config", configPath],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.equal(added.code, 0, added.stderr);
+  assert.ok(added.stdout.includes("Added surface 'custom'"));
+
+  const before = await fs.readFile(configPath, "utf8");
+  const collision = await runCli(
+    ["surface", "add", two, "--name", "custom", "--config", configPath],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.notEqual(collision.code, 0);
+  assert.match(collision.stderr, /name "custom" is already taken/);
+  assert.match(collision.stderr, /pass --name <name>/);
+  assert.equal(await fs.readFile(configPath, "utf8"), before, "collision writes nothing");
+
+  const other = await runCli(
+    ["surface", "add", two, "--config", configPath, "--json"],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.equal(other.code, 0, other.stderr);
+  assert.equal(parseJson(other, "add second --json").name, path.basename(two));
+
+  const third = await runCli(
+    ["surface", "add", three, "--name", "custom", "--config", configPath, "--json"],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.notEqual(third.code, 0);
+  assert.equal(parseJson(third, "collision --json").success, false);
+});
+
+test("yaleb surface list --json reports name, root and exists-on-disk", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const one = await makeDir(t, "yaleb-list-one-");
+  const two = await makeDir(t, "yaleb-list-two-");
+  const vault = await makeVault(t);
+
+  for (const dir of [one, two]) {
+    const r = await runCli(["surface", "add", dir, "--config", configPath], {
+      env: { BRAIN_ROOT: vault },
+    });
+    assert.equal(r.code, 0, r.stderr);
+  }
+  await fs.rm(two, { recursive: true, force: true });
+
+  const listed = await runCli(["surface", "list", "--config", configPath, "--json"], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.deepEqual(parseJson(listed, "surface list --json"), [
+    { name: path.basename(one), root: one, exists: true },
+    { name: path.basename(two), root: two, exists: false },
+  ]);
+
+  const human = await runCli(["surface", "list", "--config", configPath], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.equal(human.code, 0, human.stderr);
+  assert.ok(human.stdout.includes("[exists]"));
+  assert.ok(human.stdout.includes("[missing]"));
+});
+
+test("yaleb surface remove by name or root and the fresh-baseline note", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const one = await makeDir(t, "yaleb-remove-one-");
+  const two = await makeDir(t, "yaleb-remove-two-");
+  const vault = await makeVault(t);
+
+  for (const dir of [one, two]) {
+    const r = await runCli(["surface", "add", dir, "--config", configPath], {
+      env: { BRAIN_ROOT: vault },
+    });
+    assert.equal(r.code, 0, r.stderr);
+  }
+
+  const removed = await runCli(
+    ["surface", "remove", path.basename(two), "--config", configPath],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.ok(removed.stdout.includes(`Removed surface '${path.basename(two)}'`));
+  assert.match(removed.stdout, /remain in the db until the next fresh-baseline build/i);
+
+  const byRoot = await runCli(
+    ["surface", "remove", one, "--config", configPath, "--json"],
+    { env: { BRAIN_ROOT: vault } }
+  );
+  assert.equal(byRoot.code, 0, byRoot.stderr);
+  const report = parseJson(byRoot, "remove by root --json");
+  assert.deepEqual(report.removed, { name: path.basename(one), root: one });
+  assert.match(report.note, /fresh-baseline build/);
+  assert.deepEqual((await readConfig(configPath)).index_surfaces, []);
+
+  const missing = await runCli(["surface", "remove", "ghost", "--config", configPath], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.stderr, /"ghost" not found/);
+});
+
+test("yaleb surface add rejects missing dirs, files, invalid names, and dangling --name", async (t) => {
+  const { configPath } = await makeConfigDir(t);
+  const dir = await makeDir(t, "yaleb-valid-surface-");
+  const file = path.join(dir, "a.md");
+  await fs.writeFile(file, "# hi\n", "utf8");
+  const vault = await makeVault(t);
+  const before = await fs.readFile(configPath, "utf8");
+
+  const cases = [
+    [["surface", "add", path.join(dir, "nope"), "--config", configPath], /Surface directory not found/],
+    [["surface", "add", file, "--config", configPath], /not a directory/],
+    [["surface", "add", dir, "--name=bad/name", "--config", configPath], /Invalid surface name/],
+    [["surface", "add", dir, "--name=bad..name", "--config", configPath], /Invalid surface name/],
+  ];
+  for (const [argv, pattern] of cases) {
+    const r = await runCli(argv, { env: { BRAIN_ROOT: vault } });
+    assert.notEqual(r.code, 0, `expected failure for ${argv.join(" ")}`);
+    assert.match(r.stderr, pattern);
+  }
+  const dangling = await runCli(["surface", "add", dir, "--config", configPath, "--name"], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.notEqual(dangling.code, 0);
+  assert.match(dangling.stderr, /--name needs a value/);
+  assert.equal(await fs.readFile(configPath, "utf8"), before, "no failed add wrote config");
+});
+
+test("yaleb surface add warns but proceeds for roots inside vault-scanned dirs", async (t) => {
+  const root = await makeDir(t, "yaleb-guard-");
+  const { configPath } = await makeConfigDir(t, { brain_root: path.join(root, "vault") });
+  const inside = path.join(root, "vault", "projects", "nested");
+  await fs.mkdir(inside, { recursive: true });
+  const outside = path.join(root, "vault", "notes-archive");
+  await fs.mkdir(outside, { recursive: true });
+  const vault = await makeVault(t);
+
+  const warned = await runCli(["surface", "add", inside, "--config", configPath, "--json"], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.equal(warned.code, 0, warned.stderr);
+  assert.match(warned.stderr, /vault scan may double-index/);
+  const payload = parseJson(warned, "guard add --json");
+  assert.equal(payload.success, true);
+  assert.match(payload.warning, /double-index/);
+
+  const clean = await runCli(["surface", "add", outside, "--config", configPath, "--json"], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.equal(clean.code, 0, clean.stderr);
+  assert.equal(clean.stderr.trim(), "", "no guard warning outside scanned dirs");
+  assert.equal(parseJson(clean, "clean add --json").warning, undefined);
+  assert.equal((await readConfig(configPath)).index_surfaces.length, 2);
+});
+
+test("yaleb surface add feeds yaleb build dry-run counts and writes nothing", async (t) => {
+  const { configPath, dir } = await makeConfigDir(t);
+  const surface = path.join(dir, "surface-notes");
+  await fs.mkdir(surface, { recursive: true });
+  await fs.writeFile(
+    path.join(surface, "surface-note.md"),
+    "---\ntype: note\ncreated: 2026-12-26\n---\n\n# Surface gate note\n\nA note in an added surface.\n",
+    "utf8"
+  );
+  const vault = await makeVault(t);
+
+  const before = parseJson(await runCli(["build", "--config", configPath, "--json"]), "base build");
+  assert.equal(before.counts.records, 23, "golden fixture baseline");
+
+  const added = await runCli(["surface", "add", surface, "--config", configPath], {
+    env: { BRAIN_ROOT: vault },
+  });
+  assert.equal(added.code, 0, added.stderr);
+
+  const after = parseJson(await runCli(["build", "--config", configPath, "--json"]), "build with surface");
+  assert.equal(after.applied, false);
+  assert.equal(after.counts.records, before.counts.records + 1, "surface note is extracted");
+  assert.deepEqual(
+    (await fs.readdir(dir)).sort(),
+    ["config.json", "surface-notes"],
+    "dry-run writes no JSONL streams"
+  );
+});
+
+test("yaleb surface help and unknown subcommand handling", async (t) => {
+  const vault = await makeVault(t);
+  const help = await runCli(["--help"], { env: { BRAIN_ROOT: vault } });
+  assert.match(help.stdout, /surface <sub>/);
+  assert.match(help.stdout, /Manage config.index_surfaces/);
+
+  const detail = await runCli(["surface"], { env: { BRAIN_ROOT: vault } });
+  assert.match(detail.stdout, /yaleb surface add \[dir\]/);
+  assert.match(detail.stdout, /yaleb surface list/);
+  assert.match(detail.stdout, /yaleb surface remove/);
+
+  const flagHelp = await runCli(["surface", "--help"], { env: { BRAIN_ROOT: vault } });
+  assert.equal(flagHelp.stdout, detail.stdout);
+
+  const unknown = await runCli(["surface", "bogus", "--json"], { env: { BRAIN_ROOT: vault } });
+  assert.notEqual(unknown.code, 0);
+  assert.equal(parseJson(unknown, "unknown surface sub --json").success, false);
+});

@@ -1,0 +1,8 @@
+{
+  "storage-generalization": ["storage", "db", "rows", "schema", "ddl", "queryable"],
+  "tenancy": ["tenant", "kind", "scope", "scoped", "owner", "org", "decl"],
+  "record-surface": ["upsert_for", "keys", "nullable", "bulk", "chunked", "jsonb"],
+  "concurrency": ["race", "in-flight", "serve", "mutex", "semaphore", "contention"],
+  "c-parity": ["compiled", "C tier", "interpreter", "parity", "divergence"],
+  "indexer": ["recall", "records.jsonl", "drift", "ingest", "tables"]
+}

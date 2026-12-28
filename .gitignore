@@ -1,0 +1,8 @@
+config.json
+data/
+.belay-secrets
+.belay-secrets.passphrase
+node_modules
+*.log
+*.db
+*.db.key*
