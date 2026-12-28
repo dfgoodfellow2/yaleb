@@ -14,7 +14,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +26,7 @@ import { binaryAvailable, vaultFreshness } from "../src/commands/yaleb.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI_BIN = path.join(HERE, "..", "bin", "yaleb.js");
+const PTY_RUNNER = path.join(HERE, "helpers", "pty_runner.py");
 const FIXTURE_ROOT = path.join(HERE, "golden", "extract", "fixture");
 const LEDGER_REL = "personal/systems/agent-findings.md";
 const TMP_BASE = "/tmp/opencode";
@@ -89,6 +90,76 @@ async function makeVault(t, files = {}, dirs = []) {
     await fs.writeFile(abs, content, "utf8");
   }
   return root;
+}
+
+// Drive a real CLI on a PTY (readline prompts + belay's /dev/tty passphrase
+// prompt) using the Python pty helper. Answers are sent when their prompt
+// substring appears in the stripped terminal output.
+function runPty(argv, { cwd, env = {}, expect = [], timeout = 30 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("python3", [PTY_RUNNER], {
+      cwd: HERE,
+      env: { ...process.env, ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`pty runner exited ${code}: ${stderr}`));
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        reject(new Error(`pty runner emitted invalid JSON: ${stdout}\n${stderr}`));
+      }
+    });
+    child.stdin.end(JSON.stringify({ argv, cwd, env, expect, timeout }));
+  });
+}
+
+// Isolated checkout copy for interactive secrets tests: PACKAGE_ROOT follows
+// the copied src/, so `<sandbox>/backend` is the backend dir without ever
+// touching the real checkout's stores or PATH symlink. No .git / .belay-audit
+// markers are copied, so `belay secrets init` creates the store at cwd.
+async function makeInitSandbox(t) {
+  const root = await makeDir(t, "yaleb-init-pty-");
+  const home = path.join(root, "home");
+  // Mirror the real layout: HOME → yaleb checkout → backend, so the parent
+  // walk visits repo root then home (backend → repo root → home).
+  const sandbox = path.join(home, "yaleb");
+  const notes = path.join(root, "notes");
+  const state = path.join(root, "state");
+  for (const dir of [home, sandbox, notes, state]) {
+    await fs.mkdir(dir, { recursive: true });
+  }
+  for (const rel of ["package.json", "bin", "src", "backend", "synonyms.json"]) {
+    await fs.cp(path.join(PACKAGE_ROOT, rel), path.join(sandbox, rel), { recursive: true });
+  }
+  return { root, home, sandbox, notes, state, backendDir: path.join(sandbox, "backend") };
+}
+
+function initPtyExpect(notes, state, passphrase = null) {
+  const expect = [
+    { prompt: "Notes directory (your markdown files) [", reply: notes },
+    { prompt: "State directory (config + data) [", reply: state },
+  ];
+  if (passphrase !== null) {
+    expect.push(
+      { prompt: "New passphrase: ", reply: passphrase },
+      { prompt: "Confirm passphrase: ", reply: passphrase }
+    );
+  }
+  return expect;
+}
+
+function secretsHintBlock(output) {
+  const lines = output.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.startsWith("# Secrets setup (safe to paste):"));
+  assert.notEqual(start, -1, "secrets setup hint block present");
+  const end = lines.findIndex((line, i) => i > start && line.startsWith("# Next steps (safe to paste):"));
+  return lines.slice(start, end === -1 ? undefined : end).filter((line) => line.trim() !== "");
 }
 
 async function readConfig(configPath) {
@@ -243,6 +314,160 @@ test("yaleb init creates config + data and points at the installed package", asy
   assert.ok(report.secrets.includes("belay secrets init"));
   assert.equal((await fs.stat(report.data_dir)).isDirectory(), true);
   assert.deepEqual(await readConfig(report.config), report.config_data);
+});
+
+test("yaleb init non-TTY prints the exact cwd-sensitive secrets command (no store created)", async (t) => {
+  const root = await makeDir(t, "yaleb-init-secrets-");
+  const target = path.join(root, "setup");
+  const backendDir = path.join(PACKAGE_ROOT, "backend");
+  const manual = `cd ${backendDir} && belay secrets init`;
+
+  const human = await runCli(["init", target, "--no-path"], { cwd: root });
+  assert.equal(human.code, 0, `unexpected exit ${human.code}\n${human.stderr}`);
+  const lines = human.stdout.split("\n");
+  const start = lines.findIndex((line) => line.startsWith("# Secrets setup (safe to paste):"));
+  assert.notEqual(start, -1, "secrets setup hint block present");
+  const block = lines.slice(start).filter((line) => line.trim() !== "");
+  assert.ok(!block.some((line) => line.includes("•")), "no bullet-prefixed hint lines");
+  assert.ok(!block.some((line) => /^\s/.test(line)), "no indented hint lines");
+  assert.ok(block.includes(manual), `exact copy-paste command present: ${block.join("\n")}`);
+  assert.ok(block.some((line) => line.includes("belay_secrets_key_file")), "headless note kept");
+  assert.doesNotMatch(human.stdout, /New passphrase:|Confirm passphrase:/, "non-TTY never prompts");
+
+  const asJson = await runCli(["init", target, "--json"], { cwd: root });
+  assert.equal(asJson.code, 0, asJson.stderr);
+  const report = parseJson(asJson, "init --json secrets");
+  assert.ok(report.secrets.includes(manual), `json guidance names exact cwd: ${report.secrets}`);
+  assert.ok(report.secrets.includes("belay_secrets_key_file"), "headless note kept in json");
+});
+
+test("yaleb init secrets: pre-existing backend store skips re-init (unit + PTY)", async (t) => {
+  const { planInteractiveSecrets, secretsStorePath } = await import("../src/commands/init.js");
+  const box = await makeInitSandbox(t);
+  const storePath = secretsStorePath(box.backendDir);
+  const sentinel = "EXISTING-BACKEND-STORE-DO-NOT-REINIT\n";
+  await fs.writeFile(storePath, sentinel, "utf8");
+
+  let spawnCalls = 0;
+  const plan = planInteractiveSecrets({
+    belayBin: "belay",
+    backendDir: box.backendDir,
+    home: box.home,
+    spawnSecrets: () => {
+      spawnCalls += 1;
+      return { ok: true };
+    },
+  });
+  assert.equal(plan.status, "already-initialized");
+  assert.equal(plan.spawned, false);
+  assert.equal(spawnCalls, 0, "no belay secrets init when the backend store exists");
+  assert.equal(plan.storePath, storePath);
+
+  const result = await runPty(
+    ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"],
+    {
+      cwd: box.sandbox,
+      env: { HOME: box.home, FORCE_COLOR: "0" },
+      expect: initPtyExpect(box.notes, box.state),
+    }
+  );
+  assert.equal(result.status, 0, `init failed:\n${result.output}`);
+  assert.equal(result.timed_out, false, `init timed out:\n${result.output}`);
+  assert.ok(
+    result.output.includes(`✓ secrets store already initialized at ${storePath}`),
+    `status line missing:\n${result.output}`
+  );
+  assert.doesNotMatch(result.output, /New passphrase:|Confirm passphrase:|secrets store created at/);
+  assert.equal(await fs.readFile(storePath, "utf8"), sentinel, "existing store was not rewritten");
+
+  const block = secretsHintBlock(result.output);
+  assert.ok(block.every((line) => line.startsWith("# ")), `hint block stays comment-only: ${block.join("\n")}`);
+  assert.ok(block.some((line) => line.includes("belay_secrets_key_file")), "headless note kept");
+});
+
+test("yaleb init secrets: fresh PTY init creates the store at the backend dir", async (t) => {
+  const box = await makeInitSandbox(t);
+  const storePath = path.join(box.backendDir, ".belay-secrets");
+  await assert.rejects(fs.stat(storePath), { code: "ENOENT" }, "fresh sandbox has no backend store");
+
+  const result = await runPty(
+    ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"],
+    {
+      cwd: box.sandbox,
+      env: { HOME: box.home, FORCE_COLOR: "0" },
+      expect: initPtyExpect(box.notes, box.state, "pty-test-passphrase"),
+    }
+  );
+  assert.equal(result.status, 0, `init failed:\n${result.output}`);
+  assert.equal(result.timed_out, false, `init timed out:\n${result.output}`);
+  assert.ok(
+    result.output.includes(`secrets store created at ${box.backendDir}`),
+    `belay created the store from the backend dir:\n${result.output}`
+  );
+  assert.ok(result.output.includes("# secrets store ready during init"), result.output);
+  assert.ok(result.output.includes("New passphrase:") && result.output.includes("Confirm passphrase:"),
+    "interactive passphrase prompt was owned by belay");
+
+  const store = await fs.readFile(storePath, "utf8");
+  assert.ok(store.startsWith("belay-secrets"), "a real belay secrets store was created at the backend dir");
+  const block = secretsHintBlock(result.output);
+  assert.ok(block.every((line) => line.startsWith("# ")), `hint block stays copy-paste-safe: ${block.join("\n")}`);
+});
+
+test("yaleb init secrets: stray parent stores are reported and never touched", async (t) => {
+  const {
+    findStraySecretsStores,
+    straySecretsNote,
+    secretsStorePath,
+  } = await import("../src/commands/init.js");
+  const box = await makeInitSandbox(t);
+  const activePath = secretsStorePath(box.backendDir);
+  const repoRootStray = path.join(box.sandbox, ".belay-secrets");
+  const homeStray = path.join(box.home, ".belay-secrets");
+  const activeData = "ACTIVE-BACKEND-STORE\n";
+  const repoData = "UNRELATED-REPO-ROOT-STORE\n";
+  const homeData = "UNRELATED-HOME-STORE\n";
+  await fs.writeFile(activePath, activeData, "utf8");
+  await fs.writeFile(repoRootStray, repoData, "utf8");
+  await fs.writeFile(homeStray, homeData, "utf8");
+
+  assert.deepEqual(
+    findStraySecretsStores(box.backendDir, box.home),
+    [repoRootStray, homeStray],
+    "parent walk reports strays from backend → repo root → home, nearest first"
+  );
+  assert.equal(
+    straySecretsNote(repoRootStray, box.backendDir),
+    `# note: an unrelated .belay-secrets exists at ${repoRootStray} — the backend uses ${activePath}`
+  );
+
+  const result = await runPty(
+    ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"],
+    {
+      cwd: box.sandbox,
+      env: { HOME: box.home, FORCE_COLOR: "0" },
+      expect: initPtyExpect(box.notes, box.state),
+    }
+  );
+  assert.equal(result.status, 0, `init failed:\n${result.output}`);
+  assert.equal(result.timed_out, false, `init timed out:\n${result.output}`);
+  assert.ok(result.output.includes(`✓ secrets store already initialized at ${activePath}`));
+  assert.doesNotMatch(result.output, /New passphrase:|Confirm passphrase:|secrets store created at/);
+
+  const block = secretsHintBlock(result.output);
+  assert.ok(
+    block.includes(straySecretsNote(repoRootStray, box.backendDir)),
+    `repo-root awareness line missing:\n${block.join("\n")}`
+  );
+  assert.ok(
+    block.includes(straySecretsNote(homeStray, box.backendDir)),
+    `home awareness line missing:\n${block.join("\n")}`
+  );
+  assert.ok(block.every((line) => line.startsWith("# ")), `awareness lines are #-commentary: ${block.join("\n")}`);
+
+  assert.equal(await fs.readFile(activePath, "utf8"), activeData, "active store untouched");
+  assert.equal(await fs.readFile(repoRootStray, "utf8"), repoData, "repo-root stray untouched");
+  assert.equal(await fs.readFile(homeStray, "utf8"), homeData, "home stray untouched");
 });
 
 test("yaleb init honors --notes-dir / --data-dir and rejects extra positionals", async (t) => {
@@ -923,6 +1148,17 @@ test("yaleb init PATH helpers: confirm parsing, PATH membership, and manual hint
     manualPathInstruction("/abs/bin/yaleb.js"),
     "# add to PATH manually: ln -s /abs/bin/yaleb.js ~/.local/bin/yaleb   (or: npm link)"
   );
+
+  const { manualSecretsInstruction, secretsGuidance } = await import("../src/commands/init.js");
+  assert.equal(
+    manualSecretsInstruction("/home/someone/yaleb/backend"),
+    "cd /home/someone/yaleb/backend && belay secrets init"
+  );
+  assert.equal(
+    manualSecretsInstruction("/home/someone/my yaleb/backend"),
+    "cd '/home/someone/my yaleb/backend' && belay secrets init"
+  );
+  assert.ok(secretsGuidance("/home/someone/yaleb/backend").includes("belay_secrets_key_file"));
 });
 
 // ---------------------------------------------------------------------------
@@ -1011,8 +1247,8 @@ test("init interactive dir resolver: rejects non-dirs and requires explicit conf
   });
   assert.equal(dirs.notesDir, vault);
   assert.equal(dirs.stateDir, path.join(root, "yaleb-state"));
-  assert.ok(prompts[0].startsWith("Directory containing your notes ["));
-  assert.ok(prompts.some((p) => p.startsWith("Where should config + data live? [suggested: ")));
+  assert.equal(prompts[0], "Notes directory (your markdown files) [current directory]: ");
+  assert.ok(prompts.some((p) => p.startsWith("State directory (config + data) [")));
   assert.ok(prompts.includes("keep this location? [y/N] "), "guard confirm required");
   assert.ok(emitted.text.some((m) => m.includes("derived files")), "explanatory line printed");
   assert.ok(emitted.warning.some((m) => m.includes("churn in that repo's backups")));

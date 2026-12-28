@@ -14,6 +14,17 @@
 // re-prompts for a state dir. Non-interactive runs never prompt: flags win,
 // and an in-repo state dir only produces a warning on stderr.
 //
+// Secrets setup happens during interactive TTY init: if the backend program's
+// `.belay-secrets` store already exists, init skips `belay secrets init` and
+// reports its path; otherwise `belay secrets init` runs with cwd =
+// dirname(config.program) (the backend program's baseDir) and inherited stdio
+// so Belay owns the passphrase prompt and the store lands where `belay run`
+// will look for it. Unrelated stores found walking up from the backend dir to
+// the repo root and home are reported (one `# note:` line each) and never
+// touched or deleted. A declined / failed prompt prints the exact
+// `cd <backend dir> && belay secrets init` command and continues init; non-TTY
+// runs print that exact command without invoking Belay or scanning for strays.
+//
 // PATH setup is confirm-gated: interactive TTY runs offer `Add yaleb to your
 // PATH? [y/N]` after the secrets guidance and before the next-steps hints;
 // non-interactive runs print a copy-paste-safe manual instruction instead.
@@ -23,6 +34,7 @@
 // alias is the fallback. When the symlink is verified on PATH the next-steps
 // hints print the short `yaleb ...` form (matching src/lib/invocation.js).
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -144,7 +156,7 @@ export async function resolveInteractiveDirs({
       path.resolve(notesDefault) === path.resolve(cwd)
         ? "current directory"
         : notesDefault;
-    const answer = await askQuestion(`Directory containing your notes [${label}]: `);
+    const answer = await askQuestion(`Notes directory (your markdown files) [${label}]: `);
     if (answer === null) return null;
     const candidate = path.resolve(cwd, expandHome(String(answer).trim()) || notesDefault);
     let isDirectory = false;
@@ -170,7 +182,7 @@ export async function resolveInteractiveDirs({
   let stateDir = null;
   while (stateDir === null) {
     const answer = await askQuestion(
-      `Where should config + data live? [suggested: ${suggested}]: `
+      `State directory (config + data) [${suggested}]: `
     );
     if (answer === null) return null;
     const candidate = path.resolve(cwd, expandHome(String(answer).trim()) || suggested);
@@ -245,6 +257,117 @@ export function shellRcPath(home = homeDir(), shell = process.env.SHELL || "") {
 
 export function manualPathInstruction(absBin = absBinPath()) {
   return `# add to PATH manually: ln -s ${shellQuote(absBin)} ~/.local/bin/yaleb   (or: npm link)`;
+}
+
+// Exact cwd-sensitive command for provisioning the per-user secrets store where
+// the backend program's baseDir will resolve it. `belay secrets init` creates
+// `.belay-secrets` at the nearest ancestor with a .belay-policy, .belay-audit,
+// or .git marker (else the cwd) — the same resolution `belay run` uses from
+// dirname(program). Copy-paste-safe: bare command, shell-quoted cwd.
+export function manualSecretsInstruction(backendDir, belayBin = "belay") {
+  return `cd ${shellQuote(backendDir)} && ${shellQuote(belayBin)} secrets init`;
+}
+
+// Secrets guidance for --json reports (always non-TTY: init never runs the
+// interactive passphrase prompt itself).
+export function secretsGuidance(backendDir, belayBin = "belay") {
+  return (
+    `Run ${manualSecretsInstruction(backendDir, belayBin)} once (fields-only ` +
+    "seal key for records.owner_note). On a headless host, set " +
+    "config.belay_secrets_key_file to a 0600 passphrase file; do not commit it."
+  );
+}
+
+const SECRETS_STORE_NAME = ".belay-secrets";
+
+// Path of the secrets store owned by the backend program's baseDir.
+export function secretsStorePath(backendDir) {
+  return path.join(backendDir, SECRETS_STORE_NAME);
+}
+
+// Parent-directory walk (backend dir → repo root → home) for unrelated stores.
+// Stat only: never read, rename, overwrite, or delete any stray store.
+export function findStraySecretsStores(backendDir, home = homeDir()) {
+  const activeDir = path.resolve(backendDir);
+  const stopAt = path.resolve(home);
+  const strays = [];
+  let dir = path.dirname(activeDir);
+  while (dir !== path.dirname(dir)) {
+    const candidate = path.join(dir, SECRETS_STORE_NAME);
+    try {
+      if (fs.statSync(candidate)) strays.push(candidate);
+    } catch {
+      // Absent or unreadable: not our store to diagnose.
+    }
+    if (dir === stopAt) break;
+    dir = path.dirname(dir);
+  }
+  return strays;
+}
+
+// One copy-paste-safe awareness line per stray store, naming the active path.
+export function straySecretsNote(strayPath, backendDir) {
+  return (
+    `# note: an unrelated ${SECRETS_STORE_NAME} exists at ${strayPath} — ` +
+    `the backend uses ${secretsStorePath(backendDir)}`
+  );
+}
+
+// TTY-only: let Belay own the interactive passphrase prompt with inherited
+// stdio, from the backend program's directory. Ignore SIGINT in the parent so
+// Ctrl-C at the prompt reaches only the child and init can print the manual
+// instruction and continue (build --apply fails closed later if skipped).
+function provisionSecrets(belayBin, backendDir) {
+  const ignoreSigint = () => {};
+  process.on("SIGINT", ignoreSigint);
+  try {
+    const child = spawnSync(belayBin, ["secrets", "init"], {
+      cwd: backendDir,
+      stdio: "inherit",
+    });
+    if (child.error) return { ok: false, error: child.error.message };
+    return { ok: child.status === 0, status: child.status, signal: child.signal };
+  } finally {
+    process.off("SIGINT", ignoreSigint);
+  }
+}
+
+// Interactive TTY secrets decision, injectable for unit tests. An existing
+// backend store short-circuits before any belay spawn; otherwise Belay runs
+// `secrets init` in the backend dir. Parent-walk strays are reported only.
+export function planInteractiveSecrets({
+  belayBin = "belay",
+  backendDir,
+  home = homeDir(),
+  storeExists = (p) => fs.existsSync(p),
+  spawnSecrets = provisionSecrets,
+}) {
+  const storePath = secretsStorePath(backendDir);
+  const notes = findStraySecretsStores(backendDir, home).map((stray) =>
+    straySecretsNote(stray, backendDir)
+  );
+  const manual = manualSecretsInstruction(backendDir, belayBin);
+
+  if (storeExists(storePath)) {
+    return { status: "already-initialized", storePath, notes, manual, spawned: false };
+  }
+
+  const result = spawnSecrets(belayBin, backendDir);
+  if (result.ok) {
+    return { status: "created", storePath, notes, manual, spawned: true, result };
+  }
+  const reason = result.error || `exit ${result.status ?? result.signal}`;
+  return {
+    status: "failed",
+    storePath,
+    notes,
+    manual,
+    spawned: true,
+    result,
+    warningText:
+      `belay secrets init did not complete (${reason}); secrets are required for ` +
+      "build --apply — provision the store with the command below",
+  };
 }
 
 function removalNote(rcDisplay = "<rc>") {
@@ -470,10 +593,9 @@ export async function init(args) {
     const belayDbOnPath = binaryAvailable("belay-db");
     const goOnPath = binaryAvailable("go");
 
-    const secretsGuidance =
-      "Run `belay secrets init` once (fields-only seal key for records.owner_note). " +
-      "On a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; " +
-      "do not commit it.";
+    const backendDir = path.dirname(config.program);
+    const belayBin = config.belay_bin || "belay";
+    const manualSecrets = manualSecretsInstruction(backendDir, belayBin);
 
     if (useJson) {
       const pathMode = parsed["no-path"] ? "skip" : parsed.path ? "yes" : "skip";
@@ -503,7 +625,10 @@ export async function init(args) {
         go_on_path: goOnPath,
         path_setup: pathResult,
         ...(belayOnPath
-          ? { secrets: secretsGuidance, next_steps: nextSteps.map((s) => s.command) }
+          ? {
+              secrets: secretsGuidance(backendDir, belayBin),
+              next_steps: nextSteps.map((s) => s.command),
+            }
           : {
               error:
                 `belay not found on PATH; install Belay from ${BELAY_INSTALL_DOCS} ` +
@@ -535,9 +660,43 @@ export async function init(args) {
     }
 
     success(`Created ${configPath} and ${dataDir}`);
+    let secrets = null;
+    if (interactive) {
+      // Release readline before inheriting stdio: Belay reads the passphrase
+      // from /dev/tty, and an active readline on stdin would race those bytes.
+      if (rl) {
+        rl.close();
+        rl = null;
+      }
+      secrets = planInteractiveSecrets({ belayBin, backendDir });
+      if (secrets.status === "already-initialized") {
+        text(`✓ secrets store already initialized at ${secrets.storePath}`);
+      }
+      if (secrets.warningText) warning(secrets.warningText);
+    }
+
     hintSection("Secrets setup");
-    hintComment("run once (fields-only seal key for records.owner_note):");
-    hintCommand("belay secrets init");
+    // Notes already carry the `# ` comment prefix (copy-paste-safe).
+    for (const note of secrets?.notes ?? []) text(note);
+    if (interactive) {
+      if (secrets.status === "already-initialized") {
+        hintComment(
+          "build prompts for this store's passphrase (or uses config.belay_secrets_key_file)"
+        );
+      } else if (secrets.status === "created") {
+        hintComment("secrets store ready during init");
+      } else {
+        hintComment(
+          "run once (fields-only seal key for records.owner_note), from the backend program's directory:"
+        );
+        hintCommand(secrets.manual);
+      }
+    } else {
+      hintComment(
+        "run once (fields-only seal key for records.owner_note), from the backend program's directory:"
+      );
+      hintCommand(manualSecrets);
+    }
     hintComment(
       "on a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; do not commit it."
     );
@@ -549,7 +708,7 @@ export async function init(args) {
         : process.stdin.isTTY
           ? "prompt"
           : "manual";
-    const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), rl });
+    const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), rl: null });
 
     // Use the exact invocation form that works in this process's setup (see
     // src/lib/invocation.js), or the short form when PATH setup succeeded:
