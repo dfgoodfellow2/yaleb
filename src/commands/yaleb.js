@@ -83,7 +83,7 @@ export const HELP = `
 
   ${ITALIC}Usage:${RESET}
     yaleb [options]
-    yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
+    yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path] [--env] [--no-env]
     yaleb status [--config <path>] [--json]
     yaleb topics [--config <path>] [--json]
     yaleb ask <kind> <topic> [--config <path>] [--json] [--full]
@@ -104,8 +104,11 @@ export const HELP = `
     config.json, data/, and the .belay-secrets store are derived files that
     would churn the notes' git backups — and requires an explicit
     "keep this location? [y/N]" confirm before writing inside any git repo
-    other than Yaleb's own. Non-interactive runs (no TTY, --json, or
-    --data-dir) never prompt: flags win and the suggestions are skipped.
+    other than Yaleb's own. After PATH setup, a TTY also offers to persist
+    YALEB_CONFIG in the detected shell rc so every yaleb command finds the
+    config without --config (--env auto-yes, --no-env skip). Non-interactive
+    runs (no TTY, --json, or --data-dir) never prompt: flags win and the
+    suggestions are skipped.
 
   ${ITALIC}Subcommands:${RESET}
     status                      Per-table counts + latest data date (GET /status)
@@ -220,6 +223,9 @@ export const HELP = `
     --path                      With init: add yaleb to PATH without prompting
                                 (~/.local/bin symlink, rc alias fallback)
     --no-path                   With init: skip PATH setup silently
+    --env                       With init: persist YALEB_CONFIG in the shell rc
+                                without prompting (confirm-gated by default)
+    --no-env                    With init: skip YALEB_CONFIG rc setup silently
     --help                      Show this help
 
   ${ITALIC}TTY snippets vs --json:${RESET}
@@ -244,7 +250,11 @@ export const HELP = `
   ${ITALIC}Config resolution:${RESET}
     1. --config <path>
     2. $YALEB_CONFIG
-    3. Error: no default path is hardcoded; pass --config or set the env var.
+    3. ./config.json (current directory)
+    4. Walk up parent directories for config.json (up to 6 levels, git-style;
+       first match wins; a found config.json is validated, not skipped)
+    5. Error listing every searched location (with the --config / env /
+       \`yaleb init <dir>\` remedies). No default path is hardcoded.
     Every path inside the config (program, belay_bin, belay_db_bin, belay_repo,
     db_path, ingest_jsonl, synonyms_file, belay_secrets_key_file,
     index_surfaces[].root) resolves relative to the config file's directory
@@ -330,6 +340,9 @@ export const SURFACE_HELP = `
 // Config resolution
 // ---------------------------------------------------------------------------
 
+const CONFIG_FILENAME = "config.json";
+const CONFIG_MAX_PARENTS = 6;
+
 function fail(useJson, message, exitCode = 1, extra = {}) {
   if (useJson) {
     json({ success: false, error: message, ...extra });
@@ -343,17 +356,51 @@ function resolveConfigPath(configDir, value) {
   return path.isAbsolute(value) ? value : path.resolve(configDir, value);
 }
 
-function loadConfig(configArg) {
-  const configPath = configArg || process.env[CONFIG_ENV];
-  if (!configPath || !String(configPath).trim()) {
-    return {
-      error:
-        `No yaleb config: pass --config <path> or set ${CONFIG_ENV} ` +
-        `(no default path is hardcoded)`,
-    };
+// Git-style config discovery: cwd/config.json, then ../config.json,
+// ../../config.json, ... up to CONFIG_MAX_PARENTS parent levels (or the
+// filesystem root). Returns the first existing regular file plus every
+// display-form location checked, for the "no config" diagnostic.
+export function discoverConfig(startDir = process.cwd(), maxParents = CONFIG_MAX_PARENTS) {
+  const cwd = path.resolve(startDir);
+  const searched = [];
+  let dir = cwd;
+  for (let level = 0; level <= maxParents; level++) {
+    const candidate = path.join(dir, CONFIG_FILENAME);
+    const relDir = path.relative(cwd, dir).split(path.sep).join("/");
+    searched.push(level === 0 ? `./${CONFIG_FILENAME}` : `${relDir}/${CONFIG_FILENAME}`);
+    try {
+      if (fs.statSync(candidate).isFile()) return { configPath: candidate, searched };
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
+  return { configPath: null, searched };
+}
 
-  const absConfig = path.resolve(String(configPath).trim());
+// Ladder: --config <path> -> $YALEB_CONFIG -> cwd/parent discovery -> error.
+// An explicit or env path (relative to cwd) wins over discovery; a discovered
+// config.json is validated like any other (no silent fall-through to parents).
+function resolveConfigSource(configArg) {
+  for (const candidate of [configArg, process.env[CONFIG_ENV]]) {
+    const value = candidate == null ? "" : String(candidate).trim();
+    if (value) return { configPath: value };
+  }
+  const found = discoverConfig();
+  if (found.configPath) return { configPath: found.configPath };
+  return {
+    error:
+      `No yaleb config: pass --config <path>, set ${CONFIG_ENV}, or run ` +
+      `\`yaleb init <dir>\` to create one (searched: ${found.searched.join(", ")})`,
+  };
+}
+
+function loadConfig(configArg) {
+  const source = resolveConfigSource(configArg);
+  if (source.error) return source;
+  const absConfig = path.resolve(source.configPath);
   const configDir = path.dirname(absConfig);
   let raw;
   try {

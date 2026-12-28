@@ -41,9 +41,17 @@
 // alias is the fallback. When the symlink is verified on PATH the next-steps
 // hints print the short `yaleb ...` form (matching src/lib/invocation.js).
 //
-// After the PATH confirm, interactive TTY runs offer `Build the index now?
-// [y/N]` preceded by an honest scale line (`# about to index ~<N> notes from
-// <notes dir> — typically under a minute`). Accepting calls the SAME
+// YALEB_CONFIG setup is confirm-gated the same way, right after PATH setup:
+// interactive TTY runs offer to append `export YALEB_CONFIG="<abs config path>"`
+// to the detected shell rc (~/.bashrc / ~/.zshrc via shellRcPath), grep-first
+// so an existing YALEB_CONFIG line is never duplicated; non-interactive runs
+// print a copy-paste-safe manual instruction. `--env` auto-yes and `--no-env`
+// skip silently provide explicit non-interactive control.
+//
+// After the PATH and YALEB_CONFIG confirms, interactive TTY runs offer
+// `Build the index now? [y/N]` preceded by an honest scale line
+// (`# about to index ~<N> notes from <notes dir> — typically under a minute`).
+// Accepting calls the SAME
 // `buildApplyFromConfig` engine as `yaleb build --apply` (batched ingest,
 // tombstone purge, V-2 compare, atomic swap, auto-sized fuel), announcing each
 // phase in `#`-commentary before its work starts and printing the build's own
@@ -433,6 +441,29 @@ export function manualPathInstruction(absBin = absBinPath()) {
   return `# add to PATH manually: ln -s ${shellQuote(absBin)} ~/.local/bin/yaleb   (or: npm link)`;
 }
 
+export const ENV_CONFIRM_PROMPT =
+  "Set YALEB_CONFIG in your shell rc so every yaleb command finds this config? [y/N] ";
+
+// Exact rc line: `export YALEB_CONFIG="<abs config path>"`, with shell-safe
+// escaping for backslashes, double quotes, and expansions inside the quotes.
+export function envExportLine(configPath) {
+  const abs = path.resolve(configPath);
+  const escaped = abs
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, "\\$")
+    .replace(/`/g, "\\`");
+  return `export YALEB_CONFIG="${escaped}"`;
+}
+
+export function manualEnvInstruction(configPath, rcDisplay = "~/.bashrc") {
+  return `# add YALEB_CONFIG manually: ${envExportLine(configPath)}   (then: source ${rcDisplay})`;
+}
+
+function envRemovalNote(rcDisplay = "<rc>") {
+  return `# to undo: remove the YALEB_CONFIG line from ${rcDisplay}`;
+}
+
 // Exact cwd-sensitive command for provisioning the per-user secrets store where
 // the backend program's baseDir will resolve it. `belay secrets init` creates
 // `.belay-secrets` at the nearest ancestor with a .belay-policy, .belay-audit,
@@ -678,6 +709,74 @@ async function setupPath({ mode, absBin, quiet = false, rl = null }) {
   };
 }
 
+// Confirm-gated YALEB_CONFIG persistence into the detected shell rc.
+// `mode`: "prompt" (TTY confirm), "yes" (--env), "manual" (non-TTY manual
+// instruction), "skip" (--no-env). Grep-first before appending so an existing
+// assignment (or the exact export line) is never duplicated.
+export async function setupEnvConfig(configPath, {
+  mode = "prompt",
+  home = homeDir(),
+  shell = process.env.SHELL || "",
+  quiet = false,
+  rl = null,
+  emit = { text, hintCommand, hintComment, success, warning },
+} = {}) {
+  if (quiet) emit = { text() {}, hintCommand() {}, hintComment() {}, success() {}, warning() {} };
+  const absConfig = path.resolve(configPath);
+  const line = envExportLine(absConfig);
+  const rcPath = shellRcPath(home, shell);
+  const rcDisplay = `~/${path.basename(rcPath)}`;
+  const manual = manualEnvInstruction(absConfig, rcDisplay);
+  const base = { line, rcPath, rcDisplay, manual, appended: false };
+
+  if (mode === "skip") return { ...base, status: "skipped" };
+  if (mode === "manual") {
+    emit.hintComment(manual);
+    return { ...base, status: "manual" };
+  }
+
+  if (mode === "prompt") {
+    const ownRl = !rl;
+    const input = rl || readline.createInterface({ input: process.stdin, output: process.stdout });
+    let answer = "";
+    try {
+      answer = await input.question(ENV_CONFIRM_PROMPT);
+    } catch {
+      answer = "";
+    } finally {
+      if (ownRl) input.close();
+    }
+    if (!isYesAnswer(answer)) {
+      emit.hintComment(manual);
+      return { ...base, status: "declined" };
+    }
+  }
+
+  let content = "";
+  try {
+    content = fs.readFileSync(rcPath, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+
+  const alreadyPresent = content
+    .split(/\r?\n/)
+    .some((l) => l.trim() === line || /^\s*(?:export\s+)?YALEB_CONFIG\s*=/.test(l));
+  if (alreadyPresent) {
+    emit.text(
+      `YALEB_CONFIG already set in ${rcDisplay} — run: source ${rcDisplay} (or open a new shell)`
+    );
+    return { ...base, status: "already-present" };
+  }
+
+  const prefix = content && !content.endsWith("\n") ? "\n" : "";
+  fs.appendFileSync(rcPath, `${prefix}${line}\n`, "utf8");
+  emit.hintCommand(line);
+  emit.text(`added YALEB_CONFIG to ${rcDisplay} — run: source ${rcDisplay} (or open a new shell)`);
+  emit.text(envRemovalNote(rcDisplay));
+  return { ...base, status: "appended", appended: true };
+}
+
 export async function init(args) {
   const parsed = parseArgs(args, {
     flags: {
@@ -686,18 +785,22 @@ export async function init(args) {
       json: { kind: "bool" },
       path: { kind: "bool" },
       "no-path": { kind: "bool" },
+      env: { kind: "bool" },
+      "no-env": { kind: "bool" },
       help: { kind: "bool" },
     },
   });
 
   if (parsed.help) {
     text(`
-  ${CYAN}yaleb init${RESET} [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
+  ${CYAN}yaleb init${RESET} [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path] [--env] [--no-env]
 
   Interactive (TTY): prompt for the notes directory and where config + data
   live. If the notes dir is inside a git repo, suggest a state dir OUTSIDE it
   (derived files inside the notes' git repo churn its backups) and require an
-  explicit confirm to keep an in-repo location.
+  explicit confirm to keep an in-repo location. After PATH setup, a TTY also
+  offers to persist YALEB_CONFIG in the detected shell rc so every yaleb
+  command finds the config.
   Non-interactive (no TTY, --json, or --data-dir): no prompts — flags win;
   [dir] (default cwd) holds config.json + data/, and the outside-repo
   suggestions are skipped (an in-repo location only prints a warning).
@@ -706,11 +809,13 @@ export async function init(args) {
   --json        Emit a JSON report (never prompts)
   --path        Add yaleb to PATH without prompting (~/.local/bin symlink, rc alias fallback)
   --no-path     Skip PATH setup silently
+  --env         Set YALEB_CONFIG in the shell rc without prompting (confirm-gated by default)
+  --no-env      Skip YALEB_CONFIG rc setup silently
 `);
     return;
   }
 
-  const usage = "Usage: yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]";
+  const usage = "Usage: yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path] [--env] [--no-env]";
   if (parsed._positionals.length > 1) {
     error(usage);
     process.exitCode = 1;
@@ -721,6 +826,13 @@ export async function init(args) {
   const cwd = process.cwd();
   const ownRoot = yalebRepoRoot();
   const interactive = Boolean(process.stdin.isTTY && !useJson && !parsed["data-dir"]);
+  const envMode = parsed["no-env"]
+    ? "skip"
+    : parsed.env
+      ? "yes"
+      : interactive
+        ? "prompt"
+        : "manual";
   let rl = null;
 
   try {
@@ -809,6 +921,7 @@ export async function init(args) {
     if (useJson) {
       const pathMode = parsed["no-path"] ? "skip" : parsed.path ? "yes" : "skip";
       const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), quiet: true });
+      const envResult = await setupEnvConfig(configPath, { mode: envMode, quiet: true });
       // Exact invocation form that works in this process's setup, unless PATH
       // setup just verified the short form (see src/lib/invocation.js).
       const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
@@ -833,6 +946,7 @@ export async function init(args) {
         belay_db_on_path: belayDbOnPath,
         go_on_path: goOnPath,
         path_setup: pathResult,
+        env_setup: envResult,
         ...(belayOnPath
           ? {
               secrets: secretsGuidance(backendDir, belayBin),
@@ -918,6 +1032,7 @@ export async function init(args) {
           ? "prompt"
           : "manual";
     const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), rl: null });
+    const envResult = await setupEnvConfig(configPath, { mode: envMode, rl: null });
 
     // Use the exact invocation form that works in this process's setup (see
     // src/lib/invocation.js), or the short form when PATH setup succeeded:

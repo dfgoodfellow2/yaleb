@@ -20,7 +20,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { snippet, scoreRow, rankRows, asciiLower, PACKAGE_ROOT, VERSION } from "../src/commands/yaleb.js";
+import {
+  snippet,
+  scoreRow,
+  rankRows,
+  asciiLower,
+  discoverConfig,
+  PACKAGE_ROOT,
+  VERSION,
+} from "../src/commands/yaleb.js";
 import { asciiLower as libAsciiLower } from "../src/lib/searchlib.js";
 import { binaryAvailable, vaultFreshness } from "../src/commands/yaleb.js";
 
@@ -140,6 +148,8 @@ async function makeInitSandbox(t) {
   return { root, home, sandbox, notes, state, backendDir: path.join(sandbox, "backend") };
 }
 
+const ENV_CONFIRM = "Set YALEB_CONFIG in your shell rc so every yaleb command finds this config?";
+
 function initPtyExpect(notes, state, passphrase = null, findingsReply = "") {
   const expect = [
     { prompt: "Notes directory (your markdown files) [", reply: notes },
@@ -155,7 +165,8 @@ function initPtyExpect(notes, state, passphrase = null, findingsReply = "") {
       { prompt: "Confirm passphrase: ", reply: passphrase }
     );
   }
-  // Decline the optional first build (secrets-only PTY tests).
+  // Decline YALEB_CONFIG persistence and the optional first build (secrets-only PTY tests).
+  expect.push({ prompt: ENV_CONFIRM, reply: "n" });
   expect.push({ prompt: "Build the index now? [y/N] ", reply: "n" });
   return expect;
 }
@@ -164,13 +175,15 @@ function secretsHintBlock(output) {
   const lines = output.split(/\r?\n/);
   const start = lines.findIndex((line) => line.startsWith("# Secrets setup (safe to paste):"));
   assert.notEqual(start, -1, "secrets setup hint block present");
-  // The secrets block ends where interactive init moves on to PATH setup /
+  // The secrets block ends where interactive init moves on to PATH / env setup /
   // the optional build step, or where Next steps begins in non-TTY runs.
   const end = lines.findIndex(
     (line, i) =>
       i > start &&
       (line.startsWith("# Next steps (safe to paste):") ||
         line.startsWith("Add yaleb to your PATH?") ||
+        line.startsWith(ENV_CONFIRM) ||
+        line.startsWith("# add YALEB_CONFIG manually:") ||
         line.startsWith("# about to index "))
   );
   return lines.slice(start, end === -1 ? undefined : end).filter((line) => line.trim() !== "");
@@ -284,10 +297,21 @@ test("yaleb --help, help surface, --version, and unknown command", async (t) => 
   assert.match(help.stdout, /--no-path/);
   assert.match(help.stdout, /surface <sub>/);
 
+  // Full help (yaleb help init / yaleb --help on a verb) documents the ladder
+  // and the init --env/--no-env flags.
+  const fullHelp = await runCli(["help", "init"], { env: { BRAIN_ROOT: vault } });
+  assert.equal(fullHelp.code, 0, fullHelp.stderr);
+  assert.match(fullHelp.stdout, /--env\s+With init: persist YALEB_CONFIG/);
+  assert.match(fullHelp.stdout, /--no-env\s+With init: skip YALEB_CONFIG/);
+  assert.match(fullHelp.stdout, /\.\/config\.json \(current directory\)/);
+  assert.match(fullHelp.stdout, /Walk up parent directories for config\.json/);
+
   const initHelp = await runCli(["init", "--help"]);
   assert.equal(initHelp.code, 0, initHelp.stderr);
   assert.match(initHelp.stdout, /--path\s+Add yaleb to PATH without prompting/);
   assert.match(initHelp.stdout, /--no-path\s+Skip PATH setup silently/);
+  assert.match(initHelp.stdout, /--env\s+Set YALEB_CONFIG in the shell rc without prompting/);
+  assert.match(initHelp.stdout, /--no-env\s+Skip YALEB_CONFIG rc setup silently/);
 
   const version = await runCli(["--version"], { env: { BRAIN_ROOT: vault } });
   assert.equal(version.code, 0, version.stderr);
@@ -897,7 +921,7 @@ test("yaleb build sentinel: dry-run leaves streams byte-identical; --apply write
 });
 
 // ---------------------------------------------------------------------------
-// 5. Config resolution and argument guards
+// 5. Config discovery ladder and argument guards
 // ---------------------------------------------------------------------------
 
 test("yaleb config resolution: YALEB_CONFIG, --config guard, and positional shape", async (t) => {
@@ -906,9 +930,17 @@ test("yaleb config resolution: YALEB_CONFIG, --config guard, and positional shap
   assert.equal(viaEnv.code, 0, viaEnv.stderr);
   assert.deepEqual(parseJson(viaEnv, "YALEB_CONFIG build").counts, { records: 23, links: 4, sessions: 1 });
 
+  // No config.json in the checkout or its ancestors: the error names the
+  // searched locations and every remedy.
   const noConfig = await runCli(["status", "--json"], { env: { YALEB_CONFIG: "" } });
   assert.notEqual(noConfig.code, 0);
-  assert.match(parseJson(noConfig, "no config").error, /No yaleb config/);
+  const noConfigError = parseJson(noConfig, "no config").error;
+  assert.match(noConfigError, /^No yaleb config: pass --config <path>, set YALEB_CONFIG, or run `yaleb init <dir>` to create one \(searched: \.\/config\.json, \.\.\/config\.json/);
+  assert.match(
+    noConfigError,
+    /\(searched: \.\/config\.json, \.\.\/config\.json, \.\.\/\.\.\/config\.json, \.\.\/\.\.\/\.\.\/config\.json, \.\.\/\.\.\/\.\.\/\.\.\/config\.json\)$/,
+    "lists cwd and each ancestor up to the filesystem root"
+  );
 
   const missingValue = await runCli(["status", "--config"], { env: { YALEB_CONFIG: "" } });
   assert.notEqual(missingValue.code, 0);
@@ -925,6 +957,73 @@ test("yaleb config resolution: YALEB_CONFIG, --config guard, and positional shap
   const badSearch = await runCli(["search", "--config", configPath, "--json"]);
   assert.notEqual(badSearch.code, 0);
   assert.match(parseJson(badSearch, "search shape").error, /Usage: yaleb search <term>/);
+});
+
+test("yaleb config discovery ladder: --config wins, env wins over cwd, cwd and parent config.json discovered", async (t) => {
+  // Config A indexes the golden fixture (23 records); config B indexes an empty
+  // vault (0 records) so each CLI run proves WHICH config was resolved.
+  const { dir: dirA, configPath: configA } = await makeConfigDir(t);
+  const emptyVault = await makeVault(t);
+  const { dir: dirB, configPath: configB } = await makeConfigDir(t, {
+    brain_root: emptyVault,
+    findings_file: "",
+  });
+  const cleanEnv = { YALEB_CONFIG: "" };
+  const counts = (r, label) => parseJson(r, label).counts.records;
+
+  // 1. --config wins over $YALEB_CONFIG and a cwd config.json.
+  const explicit = await runCli(["build", "--config", configA, "--json"], {
+    cwd: dirB,
+    env: { YALEB_CONFIG: configB },
+  });
+  assert.equal(explicit.code, 0, explicit.stderr);
+  assert.equal(counts(explicit, "--config wins"), 23);
+
+  // 2. $YALEB_CONFIG wins over ./config.json in cwd.
+  const viaEnv = await runCli(["build", "--json"], {
+    cwd: dirA,
+    env: { YALEB_CONFIG: configB },
+  });
+  assert.equal(viaEnv.code, 0, viaEnv.stderr);
+  assert.equal(counts(viaEnv, "env wins over cwd"), 0);
+
+  // 3. ./config.json in cwd discovered with no --config or env.
+  const viaCwd = await runCli(["build", "--json"], { cwd: dirA, env: cleanEnv });
+  assert.equal(viaCwd.code, 0, viaCwd.stderr);
+  assert.equal(counts(viaCwd, "cwd config.json"), 23);
+
+  // 4. Parent walk-up: config.json two levels above cwd.
+  const child = path.join(dirA, "a", "b");
+  await fs.mkdir(child, { recursive: true });
+  const viaParent = await runCli(["build", "--json"], { cwd: child, env: cleanEnv });
+  assert.equal(viaParent.code, 0, viaParent.stderr);
+  assert.equal(counts(viaParent, "parent walk-up"), 23);
+
+  // 5. Error lists every searched location, nearest first.
+  const nowhere = await makeDir(t, "yaleb-noconfig-");
+  const errResult = await runCli(["status", "--json"], { cwd: nowhere, env: cleanEnv });
+  assert.notEqual(errResult.code, 0);
+  const message = parseJson(errResult, "discovery error").error;
+  assert.match(message, /searched: \.\/config\.json, \.\.\/config\.json, \.\.\/\.\.\/config\.json/);
+  assert.match(message, /pass --config <path>, set YALEB_CONFIG, or run `yaleb init <dir>`/);
+
+  // Pure helper: first regular file wins, directory named config.json is ignored,
+  // and the walk is capped at maxParents.
+  const pure = await makeDir(t, "yaleb-discover-pure-");
+  const probe = path.join(pure, "one", "two", "three");
+  await fs.mkdir(probe, { recursive: true });
+  const found = discoverConfig(probe, 2);
+  assert.equal(found.configPath, null);
+  assert.deepEqual(found.searched, [
+    "./config.json",
+    "../config.json",
+    "../../config.json",
+  ]);
+  await fs.mkdir(path.join(pure, "one", "config.json"), { recursive: true });
+  assert.equal(discoverConfig(probe, 2).configPath, null, "a directory is not a config");
+  await fs.rmdir(path.join(pure, "one", "config.json"));
+  await fs.writeFile(path.join(pure, "one", "config.json"), "{}\n", "utf8");
+  assert.equal(discoverConfig(probe, 2).configPath, path.join(pure, "one", "config.json"));
 });
 
 // ---------------------------------------------------------------------------
@@ -1390,6 +1489,174 @@ test("yaleb init PATH helpers: confirm parsing, PATH membership, and manual hint
   assert.ok(secretsGuidance("/home/someone/yaleb/backend").includes("belay_secrets_key_file"));
 });
 
+test("yaleb init env helpers: confirm appends once (idempotent), decline gives manual instruction, already-present is skipped", async (t) => {
+  const { setupEnvConfig, envExportLine, manualEnvInstruction, ENV_CONFIRM_PROMPT } =
+    await import("../src/commands/init.js");
+  const home = await makeIsolatedHome(t, "env-units");
+  const rc = path.join(home, ".bashrc");
+  const configPath = path.join(home, "state", "config.json");
+  const line = `export YALEB_CONFIG="${configPath}"`;
+  assert.equal(envExportLine(configPath), line);
+  assert.equal(manualEnvInstruction(configPath), `# add YALEB_CONFIG manually: ${line}   (then: source ~/.bashrc)`);
+  assert.match(ENV_CONFIRM_PROMPT, /^Set YALEB_CONFIG in your shell rc so every yaleb command finds this config\? \[y\/N\] /);
+
+  const emitted = [];
+  const emit = {
+    text: (m) => emitted.push(m),
+    hintCommand: (m) => emitted.push(m),
+    hintComment: (m) => emitted.push(m),
+    success: (m) => emitted.push(m),
+    warning: (m) => emitted.push(m),
+  };
+  const prompts = [];
+
+  // Decline: manual instruction, no rc file written.
+  const declined = await setupEnvConfig(configPath, {
+    mode: "prompt",
+    home,
+    shell: "/bin/bash",
+    rl: { question: async (p) => (prompts.push(p), "n") },
+    emit,
+  });
+  assert.equal(declined.status, "declined");
+  assert.equal(declined.appended, false);
+  assert.deepEqual(prompts, [ENV_CONFIRM_PROMPT]);
+  assert.ok(emitted.includes(manualEnvInstruction(configPath)));
+  await assert.rejects(fs.access(rc), { code: "ENOENT" });
+
+  // Confirm: exact line appended once, source + undo notes printed.
+  emitted.length = 0;
+  const confirmed = await setupEnvConfig(configPath, {
+    mode: "prompt",
+    home,
+    shell: "/bin/bash",
+    rl: { question: async () => "y" },
+    emit,
+  });
+  assert.equal(confirmed.status, "appended");
+  assert.equal(confirmed.appended, true);
+  assert.equal(await fs.readFile(rc, "utf8"), `${line}\n`);
+  assert.ok(emitted.includes(line), "exact export line printed");
+  assert.ok(emitted.some((m) => m.includes("source ~/.bashrc")));
+  assert.ok(emitted.some((m) => m.startsWith("# to undo: remove the YALEB_CONFIG line from ~/.bashrc")));
+
+  // Second confirm: grep-first skip, rc byte-identical.
+  emitted.length = 0;
+  const again = await setupEnvConfig(configPath, {
+    mode: "prompt",
+    home,
+    shell: "/bin/bash",
+    rl: { question: async () => "yes" },
+    emit,
+  });
+  assert.equal(again.status, "already-present");
+  assert.equal(again.appended, false);
+  assert.equal(await fs.readFile(rc, "utf8"), `${line}\n`);
+  assert.ok(emitted.some((m) => m.includes("YALEB_CONFIG already set in ~/.bashrc")));
+
+  // An existing YALEB_CONFIG assignment (different path) also skips.
+  const otherHome = await makeIsolatedHome(t, "env-existing");
+  const otherRc = path.join(otherHome, ".zshrc");
+  await fs.writeFile(otherRc, "export YALEB_CONFIG=/some/other/config.json\n", "utf8");
+  emitted.length = 0;
+  const existing = await setupEnvConfig(configPath, {
+    mode: "yes",
+    home: otherHome,
+    shell: "/usr/bin/zsh",
+    emit,
+  });
+  assert.equal(existing.status, "already-present");
+  assert.equal(existing.appended, false);
+  assert.equal(await fs.readFile(otherRc, "utf8"), "export YALEB_CONFIG=/some/other/config.json\n");
+  assert.ok(emitted.some((m) => m.includes("YALEB_CONFIG already set in ~/.zshrc")));
+});
+
+test("yaleb init --env/--no-env CLI flags and non-TTY manual instruction", async (t) => {
+  const home = await makeIsolatedHome(t, "env-flags");
+  const target = path.join(home, "vault");
+  const rc = path.join(home, ".bashrc");
+  const line = `export YALEB_CONFIG="${path.join(target, "config.json")}"`;
+  const env = { HOME: home, SHELL: "/bin/bash" };
+
+  const manual = await runCli(["init", target], { env });
+  assert.equal(manual.code, 0, manual.stderr);
+  assert.ok(manual.stdout.includes(`# add YALEB_CONFIG manually: ${line}   (then: source ~/.bashrc)`));
+  await assert.rejects(fs.access(rc), { code: "ENOENT" });
+
+  const asJson = await runCli(["init", target, "--json"], { env });
+  assert.equal(asJson.code, 0, asJson.stderr);
+  assert.equal(parseJson(asJson, "init --json env_setup").env_setup.status, "manual");
+  await assert.rejects(fs.access(rc), { code: "ENOENT" });
+
+  const first = await runCli(["init", target, "--no-path", "--env"], { env });
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(await fs.readFile(rc, "utf8"), `${line}\n`);
+  assert.ok(first.stdout.includes(line), "exact line printed");
+  assert.ok(first.stdout.includes("source ~/.bashrc"));
+  assert.ok(first.stdout.includes("# to undo: remove the YALEB_CONFIG line from ~/.bashrc"));
+
+  const second = await runCli(["init", target, "--no-path", "--env"], { env });
+  assert.equal(second.code, 0, second.stderr);
+  assert.ok(second.stdout.includes(`YALEB_CONFIG already set in ~/.bashrc`));
+  assert.equal(await fs.readFile(rc, "utf8"), `${line}\n`, "idempotent, never duplicated");
+
+  const asJsonEnv = await runCli(["init", target, "--no-path", "--env", "--json"], { env });
+  assert.equal(asJsonEnv.code, 0, asJsonEnv.stderr);
+  assert.equal(parseJson(asJsonEnv, "init --env --json").env_setup.status, "already-present");
+
+  const skippedHome = await makeIsolatedHome(t, "env-noenv");
+  const skipped = await runCli(["init", path.join(skippedHome, "vault"), "--no-env"], {
+    env: { HOME: skippedHome, SHELL: "/bin/bash" },
+  });
+  assert.equal(skipped.code, 0, skipped.stderr);
+  assert.doesNotMatch(skipped.stdout, /YALEB_CONFIG|Set YALEB_CONFIG/);
+  await assert.rejects(fs.access(path.join(skippedHome, ".bashrc")), { code: "ENOENT" });
+});
+
+test("yaleb init PTY: confirm persists YALEB_CONFIG once; decline prints the manual instruction", async (t) => {
+  const { secretsStorePath } = await import("../src/commands/init.js");
+  const box = await makeInitSandbox(t);
+  await fs.writeFile(secretsStorePath(box.backendDir), "EXISTING-STORE\n", "utf8");
+  const rc = path.join(box.home, ".bashrc");
+  const line = `export YALEB_CONFIG="${path.join(box.state, "config.json")}"`;
+  const env = { HOME: box.home, SHELL: "/bin/bash", FORCE_COLOR: "0" };
+  const argv = ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"];
+  const expect = (envReply) =>
+    initPtyExpect(box.notes, box.state).map((step) =>
+      step.prompt === ENV_CONFIRM ? { ...step, reply: envReply } : step
+    );
+
+  const declined = await runPty(argv, {
+    cwd: box.sandbox,
+    env,
+    expect: expect("n"),
+  });
+  assert.equal(declined.status, 0, `init declined failed:\n${declined.output}`);
+  assert.ok(declined.output.includes(`# add YALEB_CONFIG manually: ${line}`), declined.output);
+  await assert.rejects(fs.access(rc), { code: "ENOENT" });
+
+  const confirmed = await runPty(argv, {
+    cwd: box.sandbox,
+    env,
+    expect: expect("y"),
+  });
+  assert.equal(confirmed.status, 0, `init confirmed failed:\n${confirmed.output}`);
+  assert.equal(confirmed.timed_out, false, confirmed.output);
+  assert.equal(await fs.readFile(rc, "utf8"), `${line}\n`);
+  assert.ok(confirmed.output.includes(line), "exact export line printed");
+  assert.ok(confirmed.output.includes("added YALEB_CONFIG to ~/.bashrc — run: source ~/.bashrc"));
+  assert.ok(confirmed.output.includes("# to undo: remove the YALEB_CONFIG line from ~/.bashrc"));
+
+  const again = await runPty(argv, {
+    cwd: box.sandbox,
+    env,
+    expect: expect("y"),
+  });
+  assert.equal(again.status, 0, `second init failed:\n${again.output}`);
+  assert.ok(again.output.includes("YALEB_CONFIG already set in ~/.bashrc"));
+  assert.equal(await fs.readFile(rc, "utf8"), `${line}\n`, "never appended twice");
+});
+
 // ---------------------------------------------------------------------------
 // 9. yaleb init — vault-footgun guard (repo detection, state suggestion, flags)
 // ---------------------------------------------------------------------------
@@ -1540,9 +1807,10 @@ async function makeInitBuildSandbox(t) {
 function initBuildExpect(box, buildAnswer, passphrase = "init-build-passphrase") {
   const expect = [
     ...initPtyExpect(box.notes, box.state, passphrase).filter(
-      (step) => step.prompt !== "Build the index now? [y/N] "
+      (step) => step.prompt !== "Build the index now? [y/N] " && step.prompt !== ENV_CONFIRM
     ),
     { prompt: "Add yaleb to your PATH? [y/N] ", reply: "n" },
+    { prompt: ENV_CONFIRM, reply: "n" },
     { prompt: "Build the index now? [y/N] ", reply: buildAnswer },
   ];
   if (buildAnswer === "y") {
