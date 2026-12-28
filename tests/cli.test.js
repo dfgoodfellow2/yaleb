@@ -424,6 +424,49 @@ test("yaleb init secrets: fresh PTY init creates the store at the backend dir", 
   assert.ok(block.every((line) => line.startsWith("# ")), `hint block stays copy-paste-safe: ${block.join("\n")}`);
 });
 
+test("yaleb init secrets: marker-bearing checkout resolves the store at the repo root", async (t) => {
+  const { findStraySecretsStores, secretsStorePath } = await import("../src/commands/init.js");
+  const box = await makeInitSandbox(t);
+  // Real checkout layout: .belay-audit / .git at repo root, backend/ underneath.
+  // Belay's StoreRoot(baseDir) walks up to that marker — so the active store is
+  // <repo-root>/.belay-secrets, not <repo-root>/backend/.belay-secrets.
+  await fs.writeFile(path.join(box.sandbox, ".belay-audit"), "trusted go.sqlite hash deadbeef\n", "utf8");
+  const activePath = path.join(box.sandbox, ".belay-secrets");
+  assert.equal(secretsStorePath(box.backendDir), activePath);
+  assert.deepEqual(findStraySecretsStores(box.backendDir, box.home), [], "active root is not a stray");
+
+  const first = await runPty(
+    ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"],
+    {
+      cwd: box.sandbox,
+      env: { HOME: box.home, FORCE_COLOR: "0" },
+      expect: initPtyExpect(box.notes, box.state, "pty-test-passphrase"),
+    }
+  );
+  assert.equal(first.status, 0, `init failed:\n${first.output}`);
+  assert.ok(
+    first.output.includes(`secrets store created at ${box.sandbox}`),
+    `belay created the store at the marker root:\n${first.output}`
+  );
+  assert.ok((await fs.readFile(activePath, "utf8")).startsWith("belay-secrets"));
+  await assert.rejects(fs.stat(path.join(box.backendDir, ".belay-secrets")), { code: "ENOENT" });
+  assert.ok(!secretsHintBlock(first.output).some((line) => line.includes("an unrelated")),
+    "active store is never reported as an unrelated stray");
+
+  // A second TTY init must recognize the existing store and not re-run belay secrets init.
+  const second = await runPty(
+    ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"],
+    {
+      cwd: box.sandbox,
+      env: { HOME: box.home, FORCE_COLOR: "0" },
+      expect: initPtyExpect(box.notes, box.state),
+    }
+  );
+  assert.equal(second.status, 0, `second init failed:\n${second.output}`);
+  assert.ok(second.output.includes(`✓ secrets store already initialized at ${activePath}`));
+  assert.doesNotMatch(second.output, /New passphrase:|Confirm passphrase:|secrets store created at/);
+});
+
 test("yaleb init secrets: stray parent stores are reported and never touched", async (t) => {
   const {
     findStraySecretsStores,

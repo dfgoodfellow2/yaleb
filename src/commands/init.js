@@ -385,19 +385,33 @@ export function secretsGuidance(backendDir, belayBin = "belay") {
 }
 
 const SECRETS_STORE_NAME = ".belay-secrets";
+const BELAY_ROOT_MARKERS = [".belay-policy", ".belay-audit", ".git"];
 
-// Path of the secrets store owned by the backend program's baseDir.
+// Path of the secrets store owned by the backend program's baseDir. Mirrors
+// Belay's secretsstore.StoreRoot(baseDir): walk up to the nearest ancestor
+// carrying a .belay-policy, .belay-audit, or .git marker, else use baseDir.
+// In the real Yaleb checkout the marker is at the repo root, so the store is
+// <repo-root>/.belay-secrets; in a marker-free checkout it is <backend>/.belay-secrets.
 export function secretsStorePath(backendDir) {
-  return path.join(backendDir, SECRETS_STORE_NAME);
+  const start = path.resolve(backendDir);
+  let dir = start;
+  while (true) {
+    if (BELAY_ROOT_MARKERS.some((marker) => fs.existsSync(path.join(dir, marker)))) {
+      return path.join(dir, SECRETS_STORE_NAME);
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return path.join(start, SECRETS_STORE_NAME);
+    dir = parent;
+  }
 }
 
-// Parent-directory walk (backend dir → repo root → home) for unrelated stores.
+// Parent-directory walk above the ACTIVE store root for unrelated stores.
 // Stat only: never read, rename, overwrite, or delete any stray store.
 export function findStraySecretsStores(backendDir, home = homeDir()) {
-  const activeDir = path.resolve(backendDir);
+  const activeRoot = path.dirname(secretsStorePath(backendDir));
   const stopAt = path.resolve(home);
   const strays = [];
-  let dir = path.dirname(activeDir);
+  let dir = path.dirname(activeRoot);
   while (dir !== path.dirname(dir)) {
     const candidate = path.join(dir, SECRETS_STORE_NAME);
     try {
