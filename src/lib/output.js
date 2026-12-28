@@ -99,3 +99,25 @@ export function printList(items) {
 export function command(example) {
   return "  " + colorize("green", example);
 }
+
+// Copy-paste-safe hint blocks: every commentary line starts with `# ` (a bash
+// no-op when pasted), and every suggested command is bare on its own line with
+// no bullet or other prefix.
+export function hintSection(title) {
+  console.log(`\n# ${title} (safe to paste):\n`);
+}
+
+export function hintComment(line) {
+  console.log("# " + line);
+}
+
+export function hintCommand(commandLine) {
+  console.log(commandLine);
+}
+
+export function printHints(steps) {
+  for (const step of steps) {
+    if (step.comment) hintComment(step.comment);
+    if (step.command) hintCommand(step.command);
+  }
+}

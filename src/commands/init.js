@@ -8,7 +8,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "../lib/args.js";
-import { json, text, item, header, section, printList, error, success, CYAN, RESET } from "../lib/output.js";
+import {
+  json,
+  text,
+  item,
+  header,
+  section,
+  hintSection,
+  hintComment,
+  hintCommand,
+  printHints,
+  error,
+  success,
+  CYAN,
+  RESET,
+} from "../lib/output.js";
+import { cliInvocation, shellQuote } from "../lib/invocation.js";
 import { binaryAvailable, PACKAGE_ROOT, VERSION } from "./yaleb.js";
 
 const BELAY_INSTALL_DOCS = "https://belay-lang.dev";
@@ -76,11 +91,18 @@ export async function init(args) {
     "On a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; " +
     "do not commit it.";
 
+  // Use the exact invocation form that works in this process's setup (see
+  // src/lib/invocation.js), and quote paths so hints paste verbatim into bash.
+  const cli = cliInvocation();
+  const configArg = shellQuote(configPath);
   const nextSteps = [
-    `yaleb build --config ${configPath} --apply`,
-    `yaleb status --config ${configPath}`,
-    `yaleb topics --config ${configPath}`,
-    `yaleb search <term> --config ${configPath}`,
+    { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
+    { comment: "check status:", command: `${cli} status --config ${configArg}` },
+    { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
+    {
+      comment: "search the index (replace 'belay' with your term):",
+      command: `${cli} search belay --config ${configArg}`,
+    },
   ];
 
   if (useJson) {
@@ -94,7 +116,7 @@ export async function init(args) {
       belay_db_on_path: belayDbOnPath,
       go_on_path: goOnPath,
       ...(belayOnPath
-        ? { secrets: secretsGuidance, next_steps: nextSteps }
+        ? { secrets: secretsGuidance, next_steps: nextSteps.map((s) => s.command) }
         : {
             error:
               `belay not found on PATH; install Belay from ${BELAY_INSTALL_DOCS} ` +
@@ -126,8 +148,10 @@ export async function init(args) {
   }
 
   success(`Created ${configPath} and ${dataDir}`);
-  section("Secrets setup");
-  text("  " + secretsGuidance);
-  section("Next steps");
-  printList(nextSteps);
+  hintSection("Secrets setup");
+  hintComment("run once (fields-only seal key for records.owner_note):");
+  hintCommand("belay secrets init");
+  hintComment("on a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; do not commit it.");
+  hintSection("Next steps");
+  printHints(nextSteps);
 }

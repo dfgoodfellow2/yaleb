@@ -258,6 +258,91 @@ test("yaleb init honors --notes-dir / --data-dir and rejects extra positionals",
   assert.match(bad.stderr, /Usage: yaleb init/);
 });
 
+test("yaleb init hints are copy-paste-safe bare commands with exact invocation form", async (t) => {
+  const root = await makeDir(t, "yaleb-init-hints-");
+  const target = path.join(root, "setup");
+  const result = await runCli(["init", target]);
+  assert.equal(result.code, 0, `unexpected exit ${result.code}\n${result.stderr}`);
+
+  const lines = result.stdout.split("\n");
+  const start = lines.findIndex((line) => line.startsWith("# Next steps (safe to paste):"));
+  assert.notEqual(start, -1, "next-steps hint block present");
+  const block = lines.slice(start).filter((line) => line.trim() !== "");
+  assert.ok(!block.some((line) => line.includes("•")), "no bullet-prefixed hint lines");
+  assert.ok(!block.some((line) => /^\s/.test(line)), "no indented hint lines");
+
+  const commands = block.filter((line) => !line.startsWith("# "));
+  assert.equal(commands.length, 4, "one bare command per next step");
+  const resolvedBin = path.resolve(CLI_BIN);
+  for (const commandLine of commands) {
+    assert.ok(
+      commandLine.startsWith(`node ${resolvedBin} `),
+      `hint must use the absolute node entrypoint: ${commandLine}`
+    );
+    // Every command line pasted verbatim into bash must invoke the CLI,
+    // never produce a shell error or "command not found".
+    const pasted = await new Promise((resolve) => {
+      execFile("bash", ["-c", commandLine], { cwd: root }, (err, stdout, stderr) => {
+        resolve({ code: err && typeof err.code === "number" ? err.code : err ? 1 : 0, stdout, stderr });
+      });
+    });
+    assert.doesNotMatch(pasted.stderr, /command not found|No such file or directory|syntax error/i);
+    assert.doesNotMatch(pasted.stdout, /command not found/i);
+  }
+
+  // `status` exits 0 when the full Belay runtime (belay-db + human secrets
+  // store) is available; otherwise the loop above already proved the pasted
+  // command invokes this exact CLI without any shell-level failure.
+  const hasSecrets = await (async () => {
+    let dir = target;
+    while (true) {
+      try {
+        await fs.access(path.join(dir, ".belay-secrets"));
+        return true;
+      } catch {
+        const parent = path.dirname(dir);
+        if (parent === dir) return false;
+        dir = parent;
+      }
+    }
+  })();
+  if (binaryAvailable("belay-db") && hasSecrets) {
+    const statusLine = commands.find((line) => line.includes(" status --config "));
+    const status = await new Promise((resolve) => {
+      execFile("bash", ["-c", statusLine], { cwd: root }, (err, stdout, stderr) => {
+        resolve({ code: err && typeof err.code === "number" ? err.code : err ? 1 : 0, stdout, stderr });
+      });
+    });
+    assert.equal(status.code, 0, `pasted status hint failed\n${status.stderr}`);
+  }
+
+  const jsonResult = await runCli(["init", target, "--json"]);
+  assert.equal(jsonResult.code, 0, jsonResult.stderr);
+  const report = parseJson(jsonResult, "init --json hints");
+  assert.ok(report.next_steps.every((line) => line.startsWith(`node ${resolvedBin} `)));
+  assert.ok(!report.next_steps.some((line) => line.includes("<term>")));
+});
+
+test("cliInvocation derives the exact runnable form from process.argv[1]", async () => {
+  const { cliInvocation, shellQuote } = await import("../src/lib/invocation.js");
+  const original = process.argv[1];
+  try {
+    // `node /abs/path/bin/yaleb.js` or `node bin/yaleb.js` → absolute node form.
+    process.argv[1] = path.resolve(CLI_BIN);
+    assert.equal(cliInvocation(), `node ${path.resolve(CLI_BIN)}`);
+    process.argv[1] = path.relative(process.cwd(), CLI_BIN);
+    assert.equal(cliInvocation(), `node ${path.resolve(CLI_BIN)}`);
+    // Symlink / npm-link invocation (`yaleb ...`): argv[1] is the link path
+    // without a .js suffix, so bare `yaleb` is genuinely on PATH.
+    process.argv[1] = "/usr/local/bin/yaleb";
+    assert.equal(cliInvocation(), "yaleb");
+  } finally {
+    process.argv[1] = original;
+  }
+  assert.equal(shellQuote("/tmp/no-spaces"), "/tmp/no-spaces");
+  assert.equal(shellQuote("/tmp/has space"), "'/tmp/has space'");
+});
+
 // ---------------------------------------------------------------------------
 // 4. yaleb build — pure dry-run sentinel + guard
 // ---------------------------------------------------------------------------
