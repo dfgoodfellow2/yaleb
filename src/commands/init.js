@@ -25,6 +25,13 @@
 // `cd <backend dir> && belay secrets init` command and continues init; non-TTY
 // runs print that exact command without invoking Belay or scanning for strays.
 //
+// Findings ledger detection happens right after the notes dir is resolved: if
+// <brain_root>/personal/systems/agent-findings.md exists, config.findings_file
+// is set to that brain_root-relative path automatically (TTY prints a `✓`
+// detection line, non-TTY includes it silently). Otherwise TTY offers an
+// optional validated prompt for another ledger; non-TTY omits the key with a
+// `# no findings ledger detected ...` note on stderr.
+//
 // PATH setup is confirm-gated: interactive TTY runs offer `Add yaleb to your
 // PATH? [y/N]` after the secrets guidance and before the next-steps hints;
 // non-interactive runs print a copy-paste-safe manual instruction instead.
@@ -76,6 +83,11 @@ import { scannedVaultFiles } from "../lib/extract.js";
 import { binaryAvailable, buildApplyFromConfig, PACKAGE_ROOT, VERSION } from "./yaleb.js";
 
 const BELAY_INSTALL_DOCS = "https://belay-lang.dev";
+
+// Default findings ledger detected under the notes dir (brain_root-relative).
+export const DEFAULT_FINDINGS_REL = "personal/systems/agent-findings.md";
+export const NO_FINDINGS_NOTE =
+  "# no findings ledger detected — set config.findings_file to index one";
 
 // `#`-commentary phase announcements, printed as each stage of the shared
 // build engine starts (copy-paste-safe).
@@ -226,6 +238,62 @@ export async function resolveInteractiveDirs({
   }
 
   return { notesDir, stateDir, suggested, notesRoot };
+}
+
+// Detect the default findings ledger under the vault root. Returns its
+// brain_root-relative posix path when it is a file, else null.
+export function detectFindingsFile(notesDir, rel = DEFAULT_FINDINGS_REL) {
+  try {
+    return fs.statSync(path.join(notesDir, rel)).isFile() ? rel : null;
+  } catch {
+    return null;
+  }
+}
+
+// Normalize a user-supplied findings path relative to notesDir (or absolute)
+// into the config value: brain_root-relative posix when inside the vault,
+// absolute otherwise (the extractor accepts both).
+function findingsConfigPath(notesDir, raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  const candidate = path.resolve(notesDir, expandHome(trimmed));
+  const rel = path.relative(notesDir, candidate).split(path.sep).join("/");
+  return rel && !rel.startsWith("../") && !path.isAbsolute(rel) ? rel : candidate;
+}
+
+// Interactive findings-ledger selection: auto-detect the default path, else
+// offer an optional prompt with existence validation. Returns
+// `{ findingsFile }` (null when skipped) or `{ cancelled: true }` for EOF.
+export async function resolveInteractiveFindings({
+  notesDir,
+  askQuestion,
+  emit = { success, error },
+}) {
+  const detected = detectFindingsFile(notesDir);
+  if (detected) {
+    emit.success(`findings ledger detected: ${detected}`);
+    return { findingsFile: detected };
+  }
+
+  while (true) {
+    const answer = await askQuestion(
+      "Findings ledger file (optional, relative to notes dir, enter to skip): "
+    );
+    if (answer === null) return { cancelled: true };
+    const findingsFile = findingsConfigPath(notesDir, answer);
+    if (findingsFile === null) return { findingsFile: null };
+    const abs = path.isAbsolute(findingsFile)
+      ? findingsFile
+      : path.join(notesDir, findingsFile);
+    let isFile = false;
+    try {
+      isFile = fs.statSync(abs).isFile();
+    } catch {
+      // Missing path — reported below.
+    }
+    if (isFile) return { findingsFile };
+    emit.error(`Not a file: ${abs} — try again`);
+  }
 }
 
 // Absolute path to this package's executable JS entrypoint, independent of how
@@ -693,12 +761,33 @@ export async function init(args) {
       }
     }
 
+    // Findings ledger: auto-detect the default path under the notes dir, or
+    // prompt for one on TTY (validating existence). Non-TTY runs stay silent
+    // about prompts but print a stderr note when no ledger was detected.
+    let findingsFile = detectFindingsFile(notesDir);
+    if (interactive) {
+      const findings = await resolveInteractiveFindings({
+        notesDir,
+        askQuestion: (prompt) => ask(rl, prompt),
+        emit: { success, error },
+      });
+      if (findings.cancelled) {
+        error("init cancelled (stdin closed)");
+        process.exitCode = 1;
+        return;
+      }
+      findingsFile = findings.findingsFile;
+    } else if (!findingsFile) {
+      console.error(NO_FINDINGS_NOTE);
+    }
+
     fs.mkdirSync(targetDir, { recursive: true });
     fs.mkdirSync(dataDir, { recursive: true });
 
     const configPath = path.join(targetDir, "config.json");
     const config = {
       brain_root: notesDir,
+      ...(findingsFile ? { findings_file: findingsFile } : {}),
       program: path.join(PACKAGE_ROOT, "backend", "records.belay"),
       db_path: relConfigPath(targetDir, path.join(dataDir, "index.db")),
       ingest_jsonl: relConfigPath(targetDir, path.join(dataDir, "records.jsonl")),

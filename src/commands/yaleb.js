@@ -246,9 +246,10 @@ export const HELP = `
     2. $YALEB_CONFIG
     3. Error: no default path is hardcoded; pass --config or set the env var.
     Every path inside the config (program, belay_bin, belay_db_bin, belay_repo,
-    db_path, ingest_jsonl, synonyms_file, findings_file,
-    belay_secrets_key_file, index_surfaces[].root) resolves relative to the
-    config file's directory (bare binary names resolve on PATH).
+    db_path, ingest_jsonl, synonyms_file, belay_secrets_key_file,
+    index_surfaces[].root) resolves relative to the config file's directory
+    (bare binary names resolve on PATH); findings_file resolves relative to
+    brain_root when relative (absolute paths work for both).
     Optional index_surfaces entries { name, root } index repo directories
     alongside the vault with
     source_path "<name>/<root-relative path>". Manage them with
@@ -418,6 +419,11 @@ function loadConfig(configArg) {
     return resolveConfigPath(configDir, value);
   };
 
+  // findings_file is vault-relative (extract.js joins it to brain_root), so a
+  // relative value resolves against brain_root — NOT the config dir, which init
+  // deliberately places outside the notes' git repo. Absolute paths still win.
+  const findingsValue = typeof data.findings_file === "string" ? data.findings_file.trim() : "";
+
   // Optional v1.1 surfaces: [{ name, root }], roots resolved relative to the
   // config file's directory (same rule as every other path in the config).
   let indexSurfaces = [];
@@ -444,6 +450,8 @@ function loadConfig(configArg) {
     if (bad) return bad;
   }
 
+  const brainRoot = resolvePath("brain_root");
+
   return {
     configPath: absConfig,
     configDir,
@@ -453,11 +461,15 @@ function loadConfig(configArg) {
     belayBin,
     belayDbBin,
     gojsonBin,
-    brainRoot: resolvePath("brain_root"),
+    brainRoot,
     dbPath: resolvePath("db_path"),
     ingestJsonl: resolvePath("ingest_jsonl"),
     synonymsFile: resolvePath("synonyms_file"),
-    findingsFile: resolvePath("findings_file"),
+    findingsFile: findingsValue
+      ? path.isAbsolute(findingsValue) || !brainRoot
+        ? findingsValue
+        : path.resolve(brainRoot, findingsValue)
+      : null,
     secretsKeyFile: resolvePath("belay_secrets_key_file"),
     indexSurfaces,
   };

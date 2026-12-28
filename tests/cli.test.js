@@ -140,10 +140,14 @@ async function makeInitSandbox(t) {
   return { root, home, sandbox, notes, state, backendDir: path.join(sandbox, "backend") };
 }
 
-function initPtyExpect(notes, state, passphrase = null) {
+function initPtyExpect(notes, state, passphrase = null, findingsReply = "") {
   const expect = [
     { prompt: "Notes directory (your markdown files) [", reply: notes },
     { prompt: "State directory (config + data) [", reply: state },
+    {
+      prompt: "Findings ledger file (optional, relative to notes dir, enter to skip):",
+      reply: findingsReply,
+    },
   ];
   if (passphrase !== null) {
     expect.push(
@@ -322,8 +326,132 @@ test("yaleb init creates config + data and points at the installed package", asy
   assert.equal(report.config_data.belay_db_bin, "belay-db");
   assert.ok(Array.isArray(report.next_steps) && report.next_steps.length > 0);
   assert.ok(report.secrets.includes("belay secrets init"));
+  assert.equal("findings_file" in report.config_data, false, "no ledger in an empty vault");
+  assert.match(result.stderr, /^# no findings ledger detected — set config\.findings_file to index one$/m);
   assert.equal((await fs.stat(report.data_dir)).isDirectory(), true);
   assert.deepEqual(await readConfig(report.config), report.config_data);
+});
+
+test("yaleb init auto-detects the fixture findings ledger and extracts golden counts", async (t) => {
+  const root = await makeDir(t, "yaleb-init-findings-");
+  const target = path.join(root, "state");
+  const result = await runCli(["init", target, "--notes-dir", FIXTURE_ROOT, "--json"]);
+  assert.equal(result.code, 0, `unexpected exit ${result.code}\n${result.stderr}`);
+  const report = parseJson(result, "init --json findings");
+  assert.equal(report.config_data.findings_file, LEDGER_REL, "brain_root-relative ledger auto-detected");
+  assert.equal((await readConfig(report.config)).findings_file, LEDGER_REL);
+  assert.equal(result.stderr.trim(), "", "non-TTY detection is silent");
+
+  const { extract, serialize } = await import("../src/lib/extract.js");
+  const extracted = await extract({
+    brain_root: report.config_data.brain_root,
+    findings_file: report.config_data.findings_file,
+  });
+  assert.equal(extracted.records.length, 23, "golden records count");
+  assert.equal(extracted.links.length, 4, "golden links count");
+  assert.equal(extracted.sessions.length, 1, "golden sessions count");
+  assert.equal(
+    serialize(extracted.records),
+    await fs.readFile(path.join(HERE, "golden", "extract", "records.jsonl"), "utf8"),
+    "serialized records byte-match the golden"
+  );
+  const goldenLedger = (
+    await fs.readFile(path.join(HERE, "golden", "extract", "records.jsonl"), "utf8")
+  )
+    .trim()
+    .split("\n")
+    .filter((line) => JSON.parse(line).source_path === LEDGER_REL);
+  assert.equal(goldenLedger.length, 3, "golden ledger entries");
+  const ledgerLines = serialize(
+    extracted.records.filter((row) => row.source_path === LEDGER_REL)
+  )
+    .trim()
+    .split("\n");
+  assert.deepEqual(ledgerLines, goldenLedger, "ledger records match the goldens");
+
+  // The CLI resolves brain_root-relative findings_file against brain_root even
+  // when config.json lives in a separate state dir outside the vault.
+  const build = await runCli(["build", "--config", report.config, "--json"]);
+  assert.equal(build.code, 0, `build dry-run failed: ${build.stderr}`);
+  assert.deepEqual(parseJson(build, "build with init config").counts, {
+    records: 23,
+    links: 4,
+    sessions: 1,
+  });
+});
+
+test("yaleb init without a findings ledger omits the key and prints a stderr note", async (t) => {
+  const vault = await makeVault(t, { "projects/demo/alpha.md": "# Alpha\n" });
+  const root = await makeDir(t, "yaleb-init-no-findings-");
+  const target = path.join(root, "state");
+  const NOTE = "# no findings ledger detected — set config.findings_file to index one";
+
+  const asJson = await runCli(["init", target, "--notes-dir", vault, "--json"]);
+  assert.equal(asJson.code, 0, asJson.stderr);
+  const report = parseJson(asJson, "init --json without findings");
+  assert.equal("findings_file" in report.config_data, false, "key omitted");
+  assert.equal("findings_file" in (await readConfig(report.config)), false);
+  assert.ok(asJson.stderr.split(/\r?\n/).includes(NOTE), `exact stderr note: ${asJson.stderr}`);
+
+  const human = await runCli(["init", target, "--notes-dir", vault, "--no-path"]);
+  assert.equal(human.code, 0, human.stderr);
+  assert.ok(human.stderr.split(/\r?\n/).includes(NOTE), `exact stderr note: ${human.stderr}`);
+  assert.equal("findings_file" in (await readConfig(report.config)), false);
+});
+
+test("init findings helpers: default detection, interactive validation and skip", async (t) => {
+  const { DEFAULT_FINDINGS_REL, detectFindingsFile, resolveInteractiveFindings } =
+    await import("../src/commands/init.js");
+  assert.equal(DEFAULT_FINDINGS_REL, "personal/systems/agent-findings.md");
+
+  const detectedVault = await makeVault(t, { [DEFAULT_FINDINGS_REL]: "# Findings\n" });
+  assert.equal(detectFindingsFile(detectedVault), DEFAULT_FINDINGS_REL);
+  const emitted = { success: [], error: [] };
+  const emit = {
+    success: (m) => emitted.success.push(m),
+    error: (m) => emitted.error.push(m),
+  };
+  const detected = await resolveInteractiveFindings({
+    notesDir: detectedVault,
+    askQuestion: async () => {
+      throw new Error("should not prompt when the default ledger exists");
+    },
+    emit,
+  });
+  assert.equal(detected.findingsFile, DEFAULT_FINDINGS_REL);
+  assert.deepEqual(emitted.success, [`findings ledger detected: ${DEFAULT_FINDINGS_REL}`]);
+
+  const customVault = await makeVault(t, { "other/ledger.md": "# Other\n" });
+  assert.equal(detectFindingsFile(customVault), null);
+  const prompts = [];
+  const answers = ["missing.md", "other/ledger.md"];
+  const custom = await resolveInteractiveFindings({
+    notesDir: customVault,
+    askQuestion: async (prompt) => {
+      prompts.push(prompt);
+      return answers.shift() ?? "";
+    },
+    emit,
+  });
+  assert.equal(custom.findingsFile, "other/ledger.md");
+  assert.equal(
+    prompts[0],
+    "Findings ledger file (optional, relative to notes dir, enter to skip): "
+  );
+  assert.equal(emitted.error.length, 1, "missing path triggers a re-prompt");
+
+  const skipped = await resolveInteractiveFindings({
+    notesDir: customVault,
+    askQuestion: async () => "",
+    emit,
+  });
+  assert.equal(skipped.findingsFile, null);
+  const cancelled = await resolveInteractiveFindings({
+    notesDir: customVault,
+    askQuestion: async () => null,
+    emit,
+  });
+  assert.equal(cancelled.cancelled, true);
 });
 
 test("yaleb init non-TTY prints the exact cwd-sensitive secrets command (no store created)", async (t) => {
@@ -389,10 +517,43 @@ test("yaleb init secrets: pre-existing backend store skips re-init (unit + PTY)"
   );
   assert.doesNotMatch(result.output, /New passphrase:|Confirm passphrase:|secrets store created at/);
   assert.equal(await fs.readFile(storePath, "utf8"), sentinel, "existing store was not rewritten");
+  assert.equal(
+    "findings_file" in (await readConfig(path.join(box.state, "config.json"))),
+    false,
+    "skipped optional findings prompt omits the key"
+  );
+  assert.doesNotMatch(result.output, /no findings ledger detected/);
 
   const block = secretsHintBlock(result.output);
   assert.ok(block.every((line) => line.startsWith("# ")), `hint block stays comment-only: ${block.join("\n")}`);
   assert.ok(block.some((line) => line.includes("belay_secrets_key_file")), "headless note kept");
+});
+
+test("yaleb init PTY: auto-detects the default findings ledger without prompting", async (t) => {
+  const { secretsStorePath } = await import("../src/commands/init.js");
+  const box = await makeInitSandbox(t);
+  await fs.writeFile(secretsStorePath(box.backendDir), "EXISTING-STORE\n", "utf8");
+  const ledgerRel = "personal/systems/agent-findings.md";
+  const ledger = path.join(box.notes, ledgerRel);
+  await fs.mkdir(path.dirname(ledger), { recursive: true });
+  await fs.writeFile(ledger, "# Findings\n", "utf8");
+
+  const result = await runPty(
+    ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"],
+    {
+      cwd: box.sandbox,
+      env: { HOME: box.home, FORCE_COLOR: "0" },
+      expect: initPtyExpect(box.notes, box.state),
+    }
+  );
+  assert.equal(result.status, 0, `init failed:\n${result.output}`);
+  assert.equal(result.timed_out, false, `init timed out:\n${result.output}`);
+  assert.ok(
+    result.output.includes(`✓ findings ledger detected: ${ledgerRel}`),
+    `detection line missing:\n${result.output}`
+  );
+  assert.doesNotMatch(result.output, /Findings ledger file \(optional/);
+  assert.equal((await readConfig(path.join(box.state, "config.json"))).findings_file, ledgerRel);
 });
 
 test("yaleb init secrets: fresh PTY init creates the store at the backend dir", async (t) => {
@@ -690,6 +851,21 @@ test("yaleb build sentinel: dry-run leaves streams byte-identical; --apply write
   const haveRuntime = binaryAvailable("belay") && binaryAvailable(dbBin);
   const applied = await runCli(["build", "--config", configPath, "--apply", "--json"]);
   const report = parseJson(applied, "yaleb build --apply");
+
+  // A full apply also needs the human's unlocked .belay-secrets store (or
+  // config.belay_secrets_key_file on headless hosts). In an unprovisioned
+  // checkout Belay fails closed with E_SECRET_MISSING after writing the JSONL
+  // streams: assert the loud failure and skip only the convergence assertions.
+  const missingSecrets =
+    applied.stderr.includes("E_SECRET_MISSING") ||
+    JSON.stringify(report).includes("E_SECRET_MISSING");
+  if (missingSecrets) {
+    assert.notEqual(applied.code, 0, "apply must fail loudly without an unlocked secrets store");
+    assert.equal(report.success, false);
+    await assert.rejects(fs.access(path.join(dataDir, "index.db")), { code: "ENOENT" });
+    t.skip("no unlocked .belay-secrets store in this checkout; fail-closed path verified");
+    return;
+  }
 
   if (haveRuntime) {
     assert.equal(applied.code, 0, `--apply failed\n${applied.stderr}\n${applied.stdout}`);
