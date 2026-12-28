@@ -151,6 +151,8 @@ function initPtyExpect(notes, state, passphrase = null) {
       { prompt: "Confirm passphrase: ", reply: passphrase }
     );
   }
+  // Decline the optional first build (secrets-only PTY tests).
+  expect.push({ prompt: "Build the index now? [y/N] ", reply: "n" });
   return expect;
 }
 
@@ -158,7 +160,15 @@ function secretsHintBlock(output) {
   const lines = output.split(/\r?\n/);
   const start = lines.findIndex((line) => line.startsWith("# Secrets setup (safe to paste):"));
   assert.notEqual(start, -1, "secrets setup hint block present");
-  const end = lines.findIndex((line, i) => i > start && line.startsWith("# Next steps (safe to paste):"));
+  // The secrets block ends where interactive init moves on to PATH setup /
+  // the optional build step, or where Next steps begins in non-TTY runs.
+  const end = lines.findIndex(
+    (line, i) =>
+      i > start &&
+      (line.startsWith("# Next steps (safe to paste):") ||
+        line.startsWith("Add yaleb to your PATH?") ||
+        line.startsWith("# about to index "))
+  );
   return lines.slice(start, end === -1 ? undefined : end).filter((line) => line.trim() !== "");
 }
 
@@ -1283,4 +1293,123 @@ test("yaleb init non-interactive --data-dir inside notes git repo works (flags w
   assert.equal((await fs.stat(path.join(notes, "data"))).isDirectory(), true);
   await assert.rejects(() => fs.access(path.join(notes, "config.json")), "config stays in --data-dir's parent");
   assert.match(result.stderr, /churn in that repo's backups/, "non-blocking warning on stderr");
+});
+
+// ---------------------------------------------------------------------------
+// 10. yaleb init — optional first build step (PTY, shared build --apply engine)
+// ---------------------------------------------------------------------------
+
+// Sandbox whose backend dir is its own git + .belay-audit root: Belay resolves
+// both the trusted-foreign grants and the secrets store baseDir there, so no
+// real checkout's store or PATH symlink is ever touched.
+async function makeInitBuildSandbox(t) {
+  const box = await makeInitSandbox(t);
+  await fs.cp(path.join(PACKAGE_ROOT, "tools"), path.join(box.sandbox, "tools"), { recursive: true });
+  await fs.copyFile(path.join(PACKAGE_ROOT, "go.mod"), path.join(box.sandbox, "go.mod"));
+  await fs.copyFile(path.join(PACKAGE_ROOT, ".belay-audit"), path.join(box.backendDir, ".belay-audit"));
+  await gitInit(box.backendDir);
+  const projects = path.join(box.notes, "projects", "demo");
+  await fs.mkdir(projects, { recursive: true });
+  await fs.writeFile(
+    path.join(projects, "alpha.md"),
+    "---\nkind: spec\ntopic: demo\ndate: 2026-12-28\n---\n# Alpha\n\nBuild step note.\n",
+    "utf8"
+  );
+  return box;
+}
+
+function initBuildExpect(box, buildAnswer, passphrase = "init-build-passphrase") {
+  const expect = [
+    ...initPtyExpect(box.notes, box.state, passphrase).filter(
+      (step) => step.prompt !== "Build the index now? [y/N] "
+    ),
+    { prompt: "Add yaleb to your PATH? [y/N] ", reply: "n" },
+    { prompt: "Build the index now? [y/N] ", reply: buildAnswer },
+  ];
+  if (buildAnswer === "y") {
+    expect.push({ prompt: "Passphrase for .belay-secrets: ", reply: passphrase });
+  }
+  return expect;
+}
+
+test("yaleb init optional build: confirmed PTY runs the full build with phase announcements", async (t) => {
+  if (!binaryAvailable("belay") || !binaryAvailable("belay-db") || !binaryAvailable("go")) {
+    t.skip("requires belay, belay-db, and go on PATH");
+    return;
+  }
+  const box = await makeInitBuildSandbox(t);
+  const argv = ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"];
+  const result = await runPty(argv, {
+    cwd: box.sandbox,
+    env: { HOME: box.home, FORCE_COLOR: "0" },
+    expect: initBuildExpect(box, "y"),
+    timeout: 90,
+  });
+  assert.equal(result.status, 0, `init build failed:\n${result.output}`);
+  assert.equal(result.timed_out, false, `init build timed out:\n${result.output}`);
+  assert.match(result.output, /^# about to index ~1 notes from .* — typically under a minute$/m);
+  assert.match(result.output, /^Build the index now\? \[y\/N\] y$/m);
+  for (const phase of [
+    "# ingesting records/links/sessions…",
+    "# purging stale keys…",
+    "# verifying (V-2 compare)…",
+  ]) {
+    assert.ok(result.output.includes(phase), `missing phase announcement: ${phase}`);
+  }
+  assert.match(result.output, /✓ index built and verified — \d+ records \/ \d+ links \/ \d+ sessions/);
+  assert.ok(result.output.includes("✓ db matches the vault (0 changed / 0 extra; convergence verified)."));
+  const configPath = path.join(box.state, "config.json");
+  const cli = `node ${path.join(box.sandbox, "bin", "yaleb.js")}`;
+  assert.ok(result.output.includes(`${cli} status --config ${configPath}`), "query next steps");
+  assert.ok(result.output.includes(`${cli} brief --config ${configPath}`), "brief next step");
+  assert.ok(
+    result.output.includes(`# rebuild anytime: yaleb build --config ${configPath} --apply`),
+    "rebuild-anytime comment"
+  );
+  assert.ok((await fs.stat(path.join(box.state, "data", "index.db"))).size > 0, "index was built");
+});
+
+test("yaleb init optional build: declined PTY skips the build and exits 0", async (t) => {
+  const box = await makeInitBuildSandbox(t);
+  const argv = ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"];
+  const result = await runPty(argv, {
+    cwd: box.sandbox,
+    env: { HOME: box.home, FORCE_COLOR: "0" },
+    expect: initBuildExpect(box, "n"),
+    timeout: 30,
+  });
+  assert.equal(result.status, 0, `init failed:\n${result.output}`);
+  assert.equal(result.timed_out, false, `init timed out:\n${result.output}`);
+  assert.ok(result.output.includes("# about to index ~1 notes from"));
+  assert.doesNotMatch(result.output, /# ingesting records\/links\/sessions…|index built and verified/);
+  const cli = `node ${path.join(box.sandbox, "bin", "yaleb.js")}`;
+  assert.ok(result.output.includes(`${cli} build --config ${path.join(box.state, "config.json")} --apply`));
+  await assert.rejects(fs.stat(path.join(box.state, "data", "index.db")), { code: "ENOENT" });
+});
+
+test("yaleb init optional build: wrong passphrase fails verbatim and preserves config/PATH/secrets", async (t) => {
+  if (!binaryAvailable("belay") || !binaryAvailable("belay-db") || !binaryAvailable("go")) {
+    t.skip("requires belay, belay-db, and go on PATH");
+    return;
+  }
+  const box = await makeInitBuildSandbox(t);
+  const argv = ["node", path.join(box.sandbox, "bin", "yaleb.js"), "init", "--no-path"];
+  const wrongExpect = initBuildExpect(box, "y");
+  wrongExpect[wrongExpect.length - 1].reply = "wrong-passphrase";
+  const result = await runPty(argv, {
+    cwd: box.sandbox,
+    env: { HOME: box.home, FORCE_COLOR: "0" },
+    expect: wrongExpect,
+    timeout: 90,
+  });
+  assert.notEqual(result.status, 0, "opted-in build failure must set init's exit code");
+  assert.equal(result.timed_out, false, `init timed out:\n${result.output}`);
+  assert.ok(
+    result.output.includes("belay run: unlocking .belay-secrets: wrong passphrase"),
+    `verbatim Belay diagnostic missing:\n${result.output}`
+  );
+  assert.ok(result.output.includes(`yaleb build --config ${path.join(box.state, "config.json")} --apply`));
+  assert.doesNotMatch(result.output, /index built and verified/);
+  assert.ok((await fs.readFile(path.join(box.state, "config.json"), "utf8")).includes("brain_root"));
+  await assert.rejects(fs.stat(path.join(box.state, "data", "index.db")), { code: "ENOENT" });
 });

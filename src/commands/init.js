@@ -33,6 +33,21 @@
 // to this package's JS entrypoint; if ~/.local/bin is not on PATH, a shell rc
 // alias is the fallback. When the symlink is verified on PATH the next-steps
 // hints print the short `yaleb ...` form (matching src/lib/invocation.js).
+//
+// After the PATH confirm, interactive TTY runs offer `Build the index now?
+// [y/N]` preceded by an honest scale line (`# about to index ~<N> notes from
+// <notes dir> — typically under a minute`). Accepting calls the SAME
+// `buildApplyFromConfig` engine as `yaleb build --apply` (batched ingest,
+// tombstone purge, V-2 compare, atomic swap, auto-sized fuel), announcing each
+// phase in `#`-commentary before its work starts and printing the build's own
+// verdict plus `✓ index built and verified — <R> records / <L> links / <S>
+// sessions`. Because Belay's `belay run` door prompts on /dev/tty on every
+// child process, init asks the human for the store passphrase ONCE and forwards
+// it through a short-lived 0600 `--secrets-key-file` deleted immediately after
+// the build (never written to config). Config/PATH/secrets survive a failed
+// build; its diagnostic is printed verbatim with the exact re-run command, and
+// init exits nonzero because the human explicitly opted in. Non-TTY runs never
+// prompt and keep the build command in next steps.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -57,9 +72,18 @@ import {
   RESET,
 } from "../lib/output.js";
 import { cliInvocation, shellQuote } from "../lib/invocation.js";
-import { binaryAvailable, PACKAGE_ROOT, VERSION } from "./yaleb.js";
+import { scannedVaultFiles } from "../lib/extract.js";
+import { binaryAvailable, buildApplyFromConfig, PACKAGE_ROOT, VERSION } from "./yaleb.js";
 
 const BELAY_INSTALL_DOCS = "https://belay-lang.dev";
+
+// `#`-commentary phase announcements, printed as each stage of the shared
+// build engine starts (copy-paste-safe).
+const BUILD_PHASE_LINES = {
+  ingest: "ingesting records/links/sessions…",
+  purge: "purging stale keys…",
+  verify: "verifying (V-2 compare)…",
+};
 
 function relConfigPath(configDir, absPath) {
   const rel = path.relative(configDir, absPath).split(path.sep).join("/");
@@ -247,6 +271,88 @@ export function localBinOnPath(envPath = process.env.PATH || "", home = homeDir(
 // Interactive confirm: y/yes (case-insensitive); anything else is a skip.
 export function isYesAnswer(answer) {
   return /^(?:y|yes)$/i.test(String(answer || "").trim());
+}
+
+// Honest scale estimate for the build confirm: exactly the files the
+// extractor's vault scan will see (findings ledger, projects/**, sessions/**).
+export async function countScannedNotes(notesDir) {
+  try {
+    const files = await scannedVaultFiles({ brain_root: notesDir, index_surfaces: [] });
+    return files.length;
+  } catch {
+    return 0;
+  }
+}
+
+async function askConfirm(prompt) {
+  const line = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return isYesAnswer(await ask(line, prompt));
+  } finally {
+    line.close();
+  }
+}
+
+// One-shot hidden-echo passphrase prompt for init's optional build step.
+// Belay's `belay run` door reads the passphrase from /dev/tty on EVERY child
+// process (each ingest chunk, purge, and compare call), so init asks the human
+// once and forwards it to the shared build via a temporary 0600
+// --secrets-key-file (deleted immediately after the build). The passphrase is
+// never persisted in config or state; Belay still owns all sealing/crypto.
+async function askBuildPassphrase(prompt = "Passphrase for .belay-secrets: ") {
+  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") return null;
+  const wasRaw = process.stdin.isRaw;
+  process.stdout.write(prompt);
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  return new Promise((resolve) => {
+    let bytes = [];
+    const finish = (value) => {
+      process.stdin.off("data", onData);
+      process.stdin.pause();
+      if (!wasRaw) process.stdin.setRawMode(false);
+      process.stdout.write("\n");
+      resolve(value);
+    };
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b === 13 || b === 10) return finish(Buffer.from(bytes).toString("utf8"));
+        if (b === 3 || b === 4) return finish(null); // Ctrl-C / Ctrl-D
+        if (b === 127 || b === 8) {
+          while (bytes.length > 0 && (bytes[bytes.length - 1] & 0xc0) === 0x80) bytes.pop();
+          bytes.pop();
+        } else if (b >= 32 || b === 9) {
+          bytes.push(b);
+        }
+      }
+    };
+    process.stdin.on("data", onData);
+  });
+}
+
+function tempDirBase() {
+  const preferred = "/tmp/opencode";
+  try {
+    if (fs.statSync(preferred).isDirectory()) return preferred;
+  } catch {
+    // fall back to the system temp dir
+  }
+  return os.tmpdir();
+}
+
+// Give the shared build a short-lived owner-only passphrase file; removed in
+// `finally` even when the build fails (config.json is never modified).
+async function withTempSecretsKeyFile(passphrase, fn) {
+  const dir = fs.mkdtempSync(path.join(tempDirBase(), "yaleb-init-"));
+  const keyFile = path.join(dir, "passphrase");
+  try {
+    fs.writeFileSync(keyFile, `${passphrase}\n`, { mode: 0o600 });
+    return await fn(keyFile);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // $SHELL decides which rc file gets the fallback alias (~/.zshrc for zsh,
@@ -715,18 +821,69 @@ export async function init(args) {
     // ~/.local/bin/yaleb is genuinely on PATH, so `yaleb` is runnable.
     const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
     const configArg = shellQuote(configPath);
-    const nextSteps = [
-      { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
-      { comment: "check status:", command: `${cli} status --config ${configArg}` },
-      { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
-      {
-        comment: "search the index (replace 'belay' with your term):",
-        command: `${cli} search belay --config ${configArg}`,
-      },
-    ];
+
+    // Optional first build on interactive TTY runs, after the PATH confirm.
+    // Runs the SAME engine as `yaleb build --apply` (no dry-run). Config,
+    // PATH, and secrets state survive any build failure; init's exit code
+    // reflects that failure only because the human explicitly opted in.
+    let built = false;
+    if (interactive && belayOnPath) {
+      const noteCount = await countScannedNotes(notesDir);
+      hintComment(`about to index ~${noteCount} notes from ${notesDir} — typically under a minute`);
+      if (await askConfirm("Build the index now? [y/N] ")) {
+        const hasStore = Boolean(
+          secrets && (secrets.status === "created" || secrets.status === "already-initialized")
+        );
+        const needPassphrase = hasStore && !config.belay_secrets_key_file;
+        const passphrase = needPassphrase ? await askBuildPassphrase() : null;
+        const runBuild = (secretsKeyFile) =>
+          buildApplyFromConfig(configPath, {
+            secretsKeyFile,
+            onPhase: (name) => hintComment(BUILD_PHASE_LINES[name]),
+          });
+        const result = needPassphrase
+          ? await withTempSecretsKeyFile(passphrase || "", runBuild)
+          : await runBuild(null);
+        built = Boolean(result && result.ok);
+        if (built) {
+          success(
+            `index built and verified — ${result.counts.records} records / ` +
+              `${result.counts.links} links / ${result.counts.sessions} sessions`
+          );
+        } else {
+          hintComment("re-run the build once the issue is fixed:");
+          text(`yaleb build --config ${configArg} --apply`);
+        }
+      }
+    }
+
+    const nextSteps = built
+      ? [
+          { comment: "check status:", command: `${cli} status --config ${configArg}` },
+          { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
+          {
+            comment: "ask (replace '*' with a kind and topic):",
+            command: `${cli} ask '*' '*' --config ${configArg}`,
+          },
+          {
+            comment: "search the index (replace 'belay' with your term):",
+            command: `${cli} search belay --config ${configArg}`,
+          },
+          { comment: "context-warmup brief:", command: `${cli} brief --config ${configArg}` },
+        ]
+      : [
+          { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
+          { comment: "check status:", command: `${cli} status --config ${configArg}` },
+          { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
+          {
+            comment: "search the index (replace 'belay' with your term):",
+            command: `${cli} search belay --config ${configArg}`,
+          },
+        ];
 
     hintSection("Next steps");
     printHints(nextSteps);
+    if (built) hintComment(`rebuild anytime: yaleb build --config ${configArg} --apply`);
   } finally {
     if (rl) rl.close();
   }

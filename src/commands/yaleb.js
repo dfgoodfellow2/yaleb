@@ -1274,20 +1274,14 @@ function buildTextApply(result) {
   }
 }
 
-async function runBuild(parsed) {
-  const useJson = Boolean(parsed.json);
-  const apply = Boolean(parsed.apply);
-  const fuelArg = parseFuelArg(parsed.fuel);
-  if (fuelArg.error) {
-    fail(useJson, fuelArg.error);
-    return;
-  }
-  const explicitFuel = fuelArg.value;
-
-  const cfg = loadConfig(parsed.config);
+// Config validation + in-memory extract + counts + auto-sized fuel, shared by
+// the dry-run report and the --apply engine. Returns null after emitting
+// diagnostics via fail() on any error.
+async function planBuild(configArg, { explicitFuel = null, useJson = false, apply = false } = {}) {
+  const cfg = loadConfig(configArg);
   if (cfg.error) {
     fail(useJson, cfg.error);
-    return;
+    return null;
   }
 
   const missing = [];
@@ -1296,7 +1290,7 @@ async function runBuild(parsed) {
   if (apply && !cfg.dbPath) missing.push("db_path");
   if (missing.length > 0) {
     fail(useJson, `yaleb build needs config keys: ${missing.join(", ")}`);
-    return;
+    return null;
   }
 
   // 1. Extract.
@@ -1309,10 +1303,10 @@ async function runBuild(parsed) {
     });
   } catch (err) {
     fail(useJson, `extract failed: ${err.message}`);
-    return;
+    return null;
   }
 
-  // 2. The counts come straight from the in-memory extract; the dry-run
+  // The counts come straight from the in-memory extract; the dry-run
   // writes NOTHING (the JSONL streams are --apply's ingest input, not the
   // report — overwriting them in a dry-run would clobber the apply's input).
   const counts = {
@@ -1320,26 +1314,47 @@ async function runBuild(parsed) {
     links: extracted.links.length,
     sessions: extracted.sessions.length,
   };
-  const fuel = fuelBudget(counts, explicitFuel);
+  return { cfg, extracted, counts, fuel: fuelBudget(counts, explicitFuel) };
+}
 
-  if (!apply) {
-    const result = {
-      applied: false,
-      counts,
-      jsonl: jsonlPaths(cfg),
-      plan: "dry-run: nothing written, nothing ingested (pass --apply to write + ingest + compare)",
-    };
-    if (useJson) json(result);
-    else buildTextDryRun(result);
-    return;
+// The shared `build --apply` engine: batched per-table ingest (<=1 MiB body
+// file chunks), tombstone purge, V-2 dual-compare, and atomic swap. Both
+// `yaleb build --apply` and `yaleb init`'s optional build step call this exact
+// path. `onPhase` prints progress commentary for init; `secretsKeyFile` is an
+// optional temporary human-supplied unlock for init that is never written to
+// config (see src/commands/init.js).
+export async function buildApplyFromConfig(configArg, {
+  explicitFuel = null,
+  useJson = false,
+  secretsKeyFile = null,
+  onPhase = null,
+} = {}) {
+  const fuelArg = parseFuelArg(explicitFuel);
+  if (fuelArg.error) {
+    fail(useJson, fuelArg.error);
+    return { ok: false, error: fuelArg.error };
   }
+  const plan = await planBuild(configArg, {
+    explicitFuel: fuelArg.value,
+    useJson,
+    apply: true,
+  });
+  if (!plan) return { ok: false, error: "build plan failed" };
+
+  const { cfg, extracted, counts, fuel } = plan;
+  const phase = (name) => {
+    if (onPhase) onPhase(name);
+  };
+  // An init-supplied unlock rides an in-memory config override so config.json
+  // is never mutated; otherwise config.belay_secrets_key_file stays authoritative.
+  const unlockCfg = secretsKeyFile ? { ...cfg, secretsKeyFile } : cfg;
 
   const applyStart = performance.now();
   const timings = [];
   const stagingDb = buildDbPath(cfg);
   // All build-phase belay calls use --db-path <stagingDb>; query verbs and the
   // post-swap convergence proof use cfg.dbPath (the published index).
-  const buildCfg = { ...cfg, dbPath: stagingDb };
+  const buildCfg = { ...unlockCfg, dbPath: stagingDb };
   const prevBackup = path.join(path.dirname(cfg.dbPath), `.index-prev-${process.pid}.db`);
   let bins;
   let paths;
@@ -1353,10 +1368,11 @@ async function runBuild(parsed) {
   let swapped = false;
   let builtAt = null;
 
-  const failPhase = (phase, err) => {
-    emitBelayFailure(phase, err);
-    if (useJson) json({ success: false, phase, error: `${phase} failed` });
+  const failPhase = (phaseName, err) => {
+    emitBelayFailure(phaseName, err);
+    if (useJson) json({ success: false, phase: phaseName, error: `${phaseName} failed` });
     process.exitCode = 1;
+    return { ok: false, counts, phase: phaseName, error: `${phaseName} failed` };
   };
 
   try {
@@ -1374,6 +1390,7 @@ async function runBuild(parsed) {
     // reads them back from disk), snapshot the staging db BEFORE ingest (the
     // drift baseline), then ingest each table in chunked per-table body calls
     // (POST /ingest/records|links|sessions).
+    phase("ingest");
     paths = writeJsonl(cfg, extracted);
     before = fetchActual(buildCfg, bins, fuel.computed);
     const t0 = timings.length;
@@ -1389,6 +1406,7 @@ async function runBuild(parsed) {
     // keys (db rows absent from the fresh extraction) are actionable tombstones
     // on ALL THREE tables: send each table's keys to POST /purge/<table>, then
     // re-read the staging db for the pre-swap convergence verdict.
+    phase("purge");
     const fresh = await extract({
       brain_root: cfg.brainRoot,
       index_surfaces: cfg.indexSurfaces,
@@ -1410,6 +1428,7 @@ async function runBuild(parsed) {
       }
     }
     purgeTimings = timings.slice(tp);
+    phase("verify");
     const after = anyPurged ? fetchActual(buildCfg, bins, fuel.computed) : afterIngest;
     const preCompare = buildCompare(fresh, before, after);
 
@@ -1419,7 +1438,7 @@ async function runBuild(parsed) {
       error("yaleb build --apply refused the atomic swap — convergence failed");
       if (useJson) json({ success: false, phase: "swap", error: "convergence check failed", compare });
       process.exitCode = 1;
-      return;
+      return { ok: false, counts, phase: "swap", error: "convergence check failed", compare };
     }
 
     // 6. Atomic swap (POSIX rename on the same filesystem). Readers never see
@@ -1438,7 +1457,7 @@ async function runBuild(parsed) {
     // 7. The authoritative convergence proof runs against the SWAPPED db —
     // what readers will see — which also verifies that the sealed rows decrypt
     // under the new filename (the db key binds rows, not the filename).
-    const postSwap = fetchActual(cfg, bins, fuel.computed);
+    const postSwap = fetchActual(unlockCfg, bins, fuel.computed);
     compare = buildCompare(fresh, before, postSwap);
     if (!compare.clean) {
       if (fs.existsSync(prevBackup)) fs.renameSync(prevBackup, cfg.dbPath);
@@ -1446,7 +1465,7 @@ async function runBuild(parsed) {
       error("yaleb build --apply rolled back the atomic swap — post-swap convergence failed");
       if (useJson) json({ success: false, phase: "swap", error: "post-swap convergence failed", compare });
       process.exitCode = 1;
-      return;
+      return { ok: false, counts, phase: "swap", error: "post-swap convergence failed", compare };
     }
     fs.rmSync(prevBackup, { force: true });
     builtAt = writeBuildMarker(cfg);
@@ -1460,15 +1479,14 @@ async function runBuild(parsed) {
       }
     }
     fs.rmSync(prevBackup, { force: true });
-    const phase = !bins
+    const failPhaseName = !bins
       ? "binaries"
       : !paths
         ? "jsonl"
         : !ingested
           ? "ingest"
           : "compare/purge";
-    failPhase(phase, err);
-    return;
+    return failPhase(failPhaseName, err);
   } finally {
     // On ANY failure delete index-build.db; on success the rename consumed it.
     if (!swapped) removeBuildDb(stagingDb);
@@ -1512,6 +1530,37 @@ async function runBuild(parsed) {
   else buildTextApply(result);
 
   process.exitCode = compare.clean ? 0 : 1;
+  return { ok: compare.clean, counts, ingested, purged, compare, fuel, result };
+}
+
+async function runBuild(parsed) {
+  const useJson = Boolean(parsed.json);
+  const fuelArg = parseFuelArg(parsed.fuel);
+  if (fuelArg.error) {
+    fail(useJson, fuelArg.error);
+    return;
+  }
+
+  if (Boolean(parsed.apply)) {
+    await buildApplyFromConfig(parsed.config, { explicitFuel: fuelArg.value, useJson });
+    return;
+  }
+
+  const plan = await planBuild(parsed.config, {
+    explicitFuel: fuelArg.value,
+    useJson,
+    apply: false,
+  });
+  if (!plan) return;
+
+  const result = {
+    applied: false,
+    counts: plan.counts,
+    jsonl: jsonlPaths(plan.cfg),
+    plan: "dry-run: nothing written, nothing ingested (pass --apply to write + ingest + compare)",
+  };
+  if (useJson) json(result);
+  else buildTextDryRun(result);
 }
 
 // ---------------------------------------------------------------------------
