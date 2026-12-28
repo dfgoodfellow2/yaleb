@@ -30,8 +30,9 @@ ${ITALIC}Usage:${RESET}
   yaleb <command> [arguments] [options]
 
 ${ITALIC}Onboarding:${RESET}
-  yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json]
+  yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
   ${DIM}Creates config.json + data/ in dir, checks belay on PATH, prints key setup.${RESET}
+  ${DIM}--path adds yaleb to PATH without prompting; --no-path skips PATH setup.${RESET}
 
 ${ITALIC}Commands:${RESET}
 ${cmd("init [dir]", "Onboard a new vault/index configuration")}

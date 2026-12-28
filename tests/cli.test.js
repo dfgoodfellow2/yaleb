@@ -195,7 +195,14 @@ test("yaleb --help, help surface, --version, and unknown command", async (t) => 
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /yaleb <command>/);
   assert.match(help.stdout, /init \[dir\]/);
+  assert.match(help.stdout, /--path/);
+  assert.match(help.stdout, /--no-path/);
   assert.match(help.stdout, /surface <sub>/);
+
+  const initHelp = await runCli(["init", "--help"]);
+  assert.equal(initHelp.code, 0, initHelp.stderr);
+  assert.match(initHelp.stdout, /--path\s+Add yaleb to PATH without prompting/);
+  assert.match(initHelp.stdout, /--no-path\s+Skip PATH setup silently/);
 
   const version = await runCli(["--version"], { env: { BRAIN_ROOT: vault } });
   assert.equal(version.code, 0, version.stderr);
@@ -761,4 +768,159 @@ test("yaleb surface help and unknown subcommand handling", async (t) => {
   const unknown = await runCli(["surface", "bogus", "--json"], { env: { BRAIN_ROOT: vault } });
   assert.notEqual(unknown.code, 0);
   assert.equal(parseJson(unknown, "unknown surface sub --json").success, false);
+});
+
+// ---------------------------------------------------------------------------
+// 8. yaleb init — confirm-gated PATH setup (HOME-isolated, never real $HOME)
+// ---------------------------------------------------------------------------
+
+async function makeIsolatedHome(t, leaf) {
+  const root = path.join(TMP_BASE, "pathfix", leaf);
+  await fs.rm(root, { recursive: true, force: true });
+  await fs.mkdir(root, { recursive: true });
+  t.after(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+function nextStepCommands(stdout) {
+  return stdout
+    .split("\n")
+    .filter((line) => line.startsWith("yaleb ") || line.startsWith("node "));
+}
+
+test("yaleb init --path on HOME=/tmp/opencode/pathfix/home creates symlink, verifies PATH, and is idempotent", async (t) => {
+  const home = await makeIsolatedHome(t, "home");
+  const localBin = path.join(home, ".local", "bin");
+  const target = path.join(home, "vault");
+  const absBin = path.resolve(CLI_BIN);
+  const env = { HOME: home, PATH: `${localBin}${path.delimiter}${process.env.PATH || ""}` };
+
+  const first = await runCli(["init", target, "--path"], { env });
+  assert.equal(first.code, 0, `unexpected exit ${first.code}\n${first.stderr}`);
+  assert.equal(await fs.readlink(path.join(localBin, "yaleb")), absBin, "symlink target is the absolute JS entrypoint");
+  assert.ok(first.stdout.includes(`# ln -s ${absBin} ~/.local/bin/yaleb`), "exact symlink command printed");
+  assert.ok(first.stdout.includes("✓ yaleb is now on PATH — try: yaleb --version"));
+  assert.match(first.stdout, /future inits will print short 'yaleb \.\.\.' hints \(see src\/lib\/invocation\.js\)/);
+  assert.ok(first.stdout.includes("# to undo: rm ~/.local/bin/yaleb (or remove the alias line from <rc>)"));
+  assert.doesNotMatch(first.stdout, /Add yaleb to your PATH\?/, "--path never prompts");
+  assert.equal((await fs.readdir(localBin)).length, 1);
+  await assert.rejects(() => fs.access(path.join(home, ".bashrc")), "no rc alias needed when PATH has ~/.local/bin");
+
+  const commands = nextStepCommands(first.stdout);
+  assert.equal(commands.length, 4, "one bare command per next step");
+  assert.ok(commands.every((line) => line.startsWith("yaleb ")), "short form after PATH setup succeeded");
+
+  const second = await runCli(["init", target, "--path"], { env });
+  assert.equal(second.code, 0, second.stderr);
+  assert.ok(second.stdout.includes(`already linked: ~/.local/bin/yaleb -> ${absBin}`));
+  assert.ok(second.stdout.includes("✓ yaleb is now on PATH — try: yaleb --version"));
+  assert.equal((await fs.readdir(localBin)).length, 1, "no duplicate symlink");
+  assert.equal(await fs.readlink(path.join(localBin, "yaleb")), absBin);
+
+  const asJson = await runCli(["init", target, "--path", "--json"], { env });
+  assert.equal(asJson.code, 0, asJson.stderr);
+  const report = parseJson(asJson, "init --path --json");
+  assert.equal(report.path_setup.succeeded, true);
+  assert.equal(report.path_setup.method, "symlink");
+  assert.equal(report.path_setup.status, "already-linked");
+  assert.ok(report.next_steps.every((line) => line.startsWith("yaleb ")));
+});
+
+test("yaleb init --path falls back to a deduplicated shell rc alias when ~/.local/bin is not on PATH", async (t) => {
+  const home = await makeIsolatedHome(t, "fallback");
+  const target = path.join(home, "vault");
+  const absBin = path.resolve(CLI_BIN);
+  const aliasLine = `alias yaleb='${absBin}'`;
+  const env = { HOME: home, SHELL: "/bin/bash" };
+
+  const first = await runCli(["init", target, "--path"], { env });
+  assert.equal(first.code, 0, `unexpected exit ${first.code}\n${first.stderr}`);
+  assert.equal(await fs.readlink(path.join(home, ".local", "bin", "yaleb")), absBin, "symlink is still created");
+  assert.ok(first.stdout.includes(`# ln -s ${absBin} ~/.local/bin/yaleb`));
+  assert.ok(first.stdout.includes("# ~/.local/bin is not on PATH; adding a shell alias instead"));
+  assert.ok(first.stdout.includes(aliasLine), "exact alias line printed before appending");
+  assert.ok(first.stdout.includes("added alias to ~/.bashrc — run: source ~/.bashrc (or open a new shell)"));
+  assert.ok(first.stdout.includes("# to undo: rm ~/.local/bin/yaleb (or remove the alias line from ~/.bashrc)"));
+  assert.equal(await fs.readFile(path.join(home, ".bashrc"), "utf8"), `${aliasLine}\n`);
+  const commands = nextStepCommands(first.stdout);
+  assert.equal(commands.length, 4);
+  assert.ok(commands.every((line) => line.startsWith(`node ${absBin} `)), "exact hints when yaleb is not on PATH");
+
+  const second = await runCli(["init", target, "--path"], { env });
+  assert.equal(second.code, 0, second.stderr);
+  assert.ok(second.stdout.includes("alias already in ~/.bashrc"));
+  assert.equal(await fs.readFile(path.join(home, ".bashrc"), "utf8"), `${aliasLine}\n`, "never append twice");
+});
+
+test("yaleb init --path fallback uses ~/.zshrc when $SHELL is zsh", async (t) => {
+  const home = await makeIsolatedHome(t, "zsh");
+  const result = await runCli(["init", path.join(home, "vault"), "--path"], {
+    env: { HOME: home, SHELL: "/usr/bin/zsh" },
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(result.stdout.includes("added alias to ~/.zshrc — run: source ~/.zshrc (or open a new shell)"));
+  assert.match(await fs.readFile(path.join(home, ".zshrc"), "utf8"), /^alias yaleb='.*bin\/yaleb\.js'\n$/);
+  await assert.rejects(() => fs.access(path.join(home, ".bashrc")));
+});
+
+test("yaleb init --no-path skips PATH setup silently", async (t) => {
+  const home = await makeIsolatedHome(t, "nop");
+  const result = await runCli(["init", path.join(home, "vault"), "--no-path"], { env: { HOME: home } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.doesNotMatch(
+    result.stdout,
+    /Add yaleb to your PATH\?|add to PATH manually|to undo:|added alias to|already linked|is now on PATH/
+  );
+  await assert.rejects(() => fs.access(path.join(home, ".local", "bin", "yaleb")));
+  await assert.rejects(() => fs.access(path.join(home, ".bashrc")));
+});
+
+test("yaleb init non-TTY default prints the manual instruction and mutates nothing", async (t) => {
+  const home = await makeIsolatedHome(t, "manual");
+  const target = path.join(home, "vault");
+  const absBin = path.resolve(CLI_BIN);
+  const result = await runCli(["init", target], { env: { HOME: home } });
+  assert.equal(result.code, 0, result.stderr);
+  const manual = `# add to PATH manually: ln -s ${absBin} ~/.local/bin/yaleb   (or: npm link)`;
+  assert.ok(result.stdout.includes(manual), "copy-paste-safe manual instruction printed");
+  assert.doesNotMatch(result.stdout, /Add yaleb to your PATH\?|to undo:|✓ yaleb is now on PATH/);
+  await assert.rejects(() => fs.access(path.join(home, ".local", "bin", "yaleb")));
+  await assert.rejects(() => fs.access(path.join(home, ".bashrc")));
+  const commands = nextStepCommands(result.stdout);
+  assert.equal(commands.length, 4);
+  assert.ok(commands.every((line) => line.startsWith(`node ${absBin} `)), "exact hints as today");
+
+  const asJson = await runCli(["init", target, "--json"], { env: { HOME: home } });
+  assert.equal(asJson.code, 0, asJson.stderr);
+  const report = parseJson(asJson, "init --json default");
+  assert.equal(report.path_setup.attempted, false);
+  assert.ok(report.next_steps.every((line) => line.startsWith(`node ${absBin} `)));
+});
+
+test("yaleb init PATH helpers: confirm parsing, PATH membership, and manual hint", async (t) => {
+  const { isYesAnswer, localBinOnPath, shellRcPath, manualPathInstruction } =
+    await import("../src/commands/init.js");
+  for (const yes of ["y", "Y", "yes", "YES", "YeS", "  yes  "]) {
+    assert.equal(isYesAnswer(yes), true, `confirm yes: ${JSON.stringify(yes)}`);
+  }
+  for (const no of ["", "n", "N", "no", "NO", "maybe", "yep", "1"]) {
+    assert.equal(isYesAnswer(no), false, `confirm skip: ${JSON.stringify(no)}`);
+  }
+
+  const home = await makeIsolatedHome(t, "helpers");
+  const localBin = path.join(home, ".local", "bin");
+  assert.equal(localBinOnPath("", home), false);
+  assert.equal(localBinOnPath(`/usr/bin${path.delimiter}/bin`, home), false);
+  assert.equal(localBinOnPath(`~/.local/bin${path.delimiter}/usr/bin`, home), true, "tilde form");
+  assert.equal(localBinOnPath(localBin, home), true, "resolved absolute form");
+  assert.equal(localBinOnPath(`${localBin}${path.sep}`, home), true, "trailing separator");
+  assert.equal(localBinOnPath("/tmp/somewhere/.local/bin", home), false, "other home's bin does not match");
+  assert.equal(shellRcPath(home, "/bin/bash"), path.join(home, ".bashrc"));
+  assert.equal(shellRcPath(home, "/usr/bin/zsh"), path.join(home, ".zshrc"));
+  assert.equal(
+    manualPathInstruction("/abs/bin/yaleb.js"),
+    "# add to PATH manually: ln -s /abs/bin/yaleb.js ~/.local/bin/yaleb   (or: npm link)"
+  );
 });

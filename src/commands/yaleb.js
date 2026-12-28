@@ -83,7 +83,7 @@ export const HELP = `
 
   ${ITALIC}Usage:${RESET}
     yaleb [options]
-    yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json]
+    yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
     yaleb status [--config <path>] [--json]
     yaleb topics [--config <path>] [--json]
     yaleb ask <kind> <topic> [--config <path>] [--json] [--full]
@@ -207,6 +207,9 @@ export const HELP = `
                                 mutates directly)
     --name <n>                  With surface add: surface name (defaults to
                                 basename of the resolved directory)
+    --path                      With init: add yaleb to PATH without prompting
+                                (~/.local/bin symlink, rc alias fallback)
+    --no-path                   With init: skip PATH setup silently
     --help                      Show this help
 
   ${ITALIC}TTY snippets vs --json:${RESET}

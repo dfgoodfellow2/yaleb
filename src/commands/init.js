@@ -1,12 +1,23 @@
-// `yaleb init [dir]` — interactive-free onboarding for a new user.
+// `yaleb init [dir]` — onboarding for a new user.
 //
 // Writes <dir>/config.json and creates <dir>/data/, points `program` and
 // `synonyms_file` at the installed Yaleb package, checks that Belay is on PATH,
 // and prints the secrets + first-build guidance. Never reads or copies any
 // user's existing notes, config, or secrets.
+//
+// PATH setup is confirm-gated: interactive TTY runs offer `Add yaleb to your
+// PATH? [y/N]` after the secrets guidance and before the next-steps hints;
+// non-interactive runs print a copy-paste-safe manual instruction instead.
+// `--path` auto-yes (no prompt) and `--no-path` skip silently provide explicit
+// non-interactive control. The preferred method is a ~/.local/bin/yaleb symlink
+// to this package's JS entrypoint; if ~/.local/bin is not on PATH, a shell rc
+// alias is the fallback. When the symlink is verified on PATH the next-steps
+// hints print the short `yaleb ...` form (matching src/lib/invocation.js).
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import readline from "node:readline/promises";
 import { parseArgs } from "../lib/args.js";
 import {
   json,
@@ -20,6 +31,7 @@ import {
   printHints,
   error,
   success,
+  warning,
   CYAN,
   RESET,
 } from "../lib/output.js";
@@ -33,30 +45,222 @@ function relConfigPath(configDir, absPath) {
   return rel && !rel.startsWith("../") && !path.isAbsolute(rel) ? rel : absPath;
 }
 
+function homeDir() {
+  return process.env.HOME || os.homedir();
+}
+
+function expandHome(value) {
+  const home = homeDir();
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~" + path.sep)) {
+    return path.join(home, value.slice(2));
+  }
+  return value;
+}
+
+// Absolute path to this package's executable JS entrypoint, independent of how
+// the current process was launched (direct `node bin/yaleb.js` or a symlink).
+function absBinPath() {
+  const argv1 = typeof process.argv[1] === "string" ? process.argv[1] : "";
+  if (/\.(?:m?js|cjs)$/i.test(path.basename(argv1))) return path.resolve(argv1);
+  return path.join(PACKAGE_ROOT, "bin", "yaleb.js");
+}
+
+// Parse PATH for <home>/.local/bin in `~` form or any resolved/realpathed form.
+export function localBinOnPath(envPath = process.env.PATH || "", home = homeDir()) {
+  const localBin = path.join(home, ".local", "bin");
+  const target = path.resolve(localBin);
+  let realTarget = null;
+  try {
+    realTarget = fs.realpathSync(target);
+  } catch {
+    // Directory may not exist yet; raw resolution still applies.
+  }
+  return String(envPath)
+    .split(path.delimiter)
+    .filter(Boolean)
+    .some((entry) => {
+      if (entry === "~/.local/bin" || entry === "~" + path.sep + ".local" + path.sep + "bin") {
+        return true;
+      }
+      const expanded = expandHome(entry);
+      if (expanded === localBin) return true;
+      const resolved = path.resolve(expanded);
+      if (resolved === target) return true;
+      if (realTarget) {
+        try {
+          return fs.realpathSync(resolved) === realTarget;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    });
+}
+
+// Interactive confirm: y/yes (case-insensitive); anything else is a skip.
+export function isYesAnswer(answer) {
+  return /^(?:y|yes)$/i.test(String(answer || "").trim());
+}
+
+// $SHELL decides which rc file gets the fallback alias (~/.zshrc for zsh,
+// ~/.bashrc otherwise).
+export function shellRcPath(home = homeDir(), shell = process.env.SHELL || "") {
+  return path.join(home, path.basename(shell) === "zsh" ? ".zshrc" : ".bashrc");
+}
+
+export function manualPathInstruction(absBin = absBinPath()) {
+  return `# add to PATH manually: ln -s ${shellQuote(absBin)} ~/.local/bin/yaleb   (or: npm link)`;
+}
+
+function removalNote(rcDisplay = "<rc>") {
+  return `# to undo: rm ~/.local/bin/yaleb (or remove the alias line from ${rcDisplay})`;
+}
+
+function setupSymlink(absBin, localBinDir, emit) {
+  const linkPath = path.join(localBinDir, "yaleb");
+  const commandLine = `ln -s ${shellQuote(absBin)} ~/.local/bin/yaleb`;
+  emit.hintComment(commandLine);
+
+  let status;
+  try {
+    const stat = fs.lstatSync(linkPath);
+    if (stat.isSymbolicLink() && fs.readlinkSync(linkPath) === absBin) {
+      status = "already-linked";
+    } else {
+      return { status: "conflict", linkPath, commandLine, onPath: false };
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      return { status: "conflict", linkPath, commandLine, onPath: false };
+    }
+    fs.mkdirSync(localBinDir, { recursive: true });
+    fs.symlinkSync(absBin, linkPath, "file");
+    status = "linked";
+  }
+
+  return { status, linkPath, commandLine, onPath: localBinOnPath() };
+}
+
+function setupAlias(absBin, rcPath, rcDisplay, emit) {
+  const aliasLine = `alias yaleb='${absBin.replace(/'/g, "'\\''")}'`;
+  emit.hintCommand(aliasLine);
+
+  let content = "";
+  try {
+    content = fs.readFileSync(rcPath, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+
+  const alreadyPresent = content.split(/\r?\n/).some((line) => line.trim() === aliasLine);
+  if (alreadyPresent) {
+    emit.text(`alias already in ${rcDisplay} — run: source ${rcDisplay} (or open a new shell)`);
+    return { aliasLine, rcPath, appended: false };
+  }
+
+  const prefix = content && !content.endsWith("\n") ? "\n" : "";
+  fs.appendFileSync(rcPath, `${prefix}${aliasLine}\n`, "utf8");
+  emit.text(`added alias to ${rcDisplay} — run: source ${rcDisplay} (or open a new shell)`);
+  return { aliasLine, rcPath, appended: true };
+}
+
+async function setupPath({ mode, absBin, quiet = false }) {
+  const emit = quiet
+    ? { text() {}, hintCommand() {}, hintComment() {}, success() {}, warning() {} }
+    : { text, hintCommand, hintComment, success, warning };
+
+  if (mode === "skip") return { attempted: false, succeeded: false };
+  if (mode === "manual") {
+    emit.text(manualPathInstruction(absBin));
+    return { attempted: false, succeeded: false };
+  }
+
+  if (mode === "prompt") {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    let answer = "";
+    try {
+      answer = await rl.question("Add yaleb to your PATH? [y/N] ");
+    } catch {
+      answer = "";
+    } finally {
+      rl.close();
+    }
+    if (!isYesAnswer(answer)) {
+      emit.text(manualPathInstruction(absBin));
+      return { attempted: false, succeeded: false };
+    }
+  }
+
+  const home = homeDir();
+  const localBinDir = path.join(home, ".local", "bin");
+  const rcPath = shellRcPath(home);
+  const rcDisplay = `~/${path.basename(rcPath)}`;
+
+  const symlink = setupSymlink(absBin, localBinDir, emit);
+  if (symlink.status === "already-linked") {
+    emit.text(`already linked: ~/.local/bin/yaleb -> ${absBin}`);
+  } else if (symlink.status === "conflict") {
+    emit.warning("~/.local/bin/yaleb already exists and points elsewhere; leaving it untouched");
+  }
+
+  if (symlink.status !== "conflict" && symlink.onPath) {
+    emit.success("yaleb is now on PATH — try: yaleb --version");
+    emit.hintComment("future inits will print short 'yaleb ...' hints (see src/lib/invocation.js)");
+    emit.text(removalNote());
+    return {
+      attempted: true,
+      succeeded: true,
+      method: "symlink",
+      status: symlink.status,
+      on_path: true,
+    };
+  }
+
+  if (symlink.status !== "conflict") {
+    emit.hintComment("~/.local/bin is not on PATH; adding a shell alias instead");
+  }
+  const alias = setupAlias(absBin, rcPath, rcDisplay, emit);
+  emit.text(removalNote(rcDisplay));
+  return {
+    attempted: true,
+    succeeded: false,
+    method: "alias",
+    status: symlink.status,
+    on_path: symlink.onPath,
+    alias_appended: alias.appended,
+  };
+}
+
 export async function init(args) {
   const parsed = parseArgs(args, {
     flags: {
       "notes-dir": { kind: "value" },
       "data-dir": { kind: "value" },
       json: { kind: "bool" },
+      path: { kind: "bool" },
+      "no-path": { kind: "bool" },
       help: { kind: "bool" },
     },
   });
 
   if (parsed.help) {
     text(`
-  ${CYAN}yaleb init${RESET} [dir] [--notes-dir <path>] [--data-dir <path>] [--json]
+  ${CYAN}yaleb init${RESET} [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
 
   Create config.json + data/ in [dir] (defaults to the current directory).
   --notes-dir   Vault root to index (defaults to [dir])
   --data-dir    Derived index directory (defaults to [dir]/data)
   --json        Emit a JSON report
+  --path        Add yaleb to PATH without prompting (~/.local/bin symlink, rc alias fallback)
+  --no-path     Skip PATH setup silently
 `);
     return;
   }
 
+  const usage = "Usage: yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]";
   if (parsed._positionals.length > 1) {
-    error("Usage: yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json]");
+    error(usage);
     process.exitCode = 1;
     return;
   }
@@ -91,21 +295,23 @@ export async function init(args) {
     "On a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; " +
     "do not commit it.";
 
-  // Use the exact invocation form that works in this process's setup (see
-  // src/lib/invocation.js), and quote paths so hints paste verbatim into bash.
-  const cli = cliInvocation();
-  const configArg = shellQuote(configPath);
-  const nextSteps = [
-    { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
-    { comment: "check status:", command: `${cli} status --config ${configArg}` },
-    { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
-    {
-      comment: "search the index (replace 'belay' with your term):",
-      command: `${cli} search belay --config ${configArg}`,
-    },
-  ];
-
   if (useJson) {
+    const pathMode = parsed["no-path"] ? "skip" : parsed.path ? "yes" : "skip";
+    const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), quiet: true });
+    // Exact invocation form that works in this process's setup, unless PATH
+    // setup just verified the short form (see src/lib/invocation.js).
+    const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
+    const configArg = shellQuote(configPath);
+    const nextSteps = [
+      { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
+      { comment: "check status:", command: `${cli} status --config ${configArg}` },
+      { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
+      {
+        comment: "search the index (replace 'belay' with your term):",
+        command: `${cli} search belay --config ${configArg}`,
+      },
+    ];
+
     json({
       success: belayOnPath,
       version: VERSION,
@@ -115,6 +321,7 @@ export async function init(args) {
       belay_on_path: belayOnPath,
       belay_db_on_path: belayDbOnPath,
       go_on_path: goOnPath,
+      path_setup: pathResult,
       ...(belayOnPath
         ? { secrets: secretsGuidance, next_steps: nextSteps.map((s) => s.command) }
         : {
@@ -152,6 +359,31 @@ export async function init(args) {
   hintComment("run once (fields-only seal key for records.owner_note):");
   hintCommand("belay secrets init");
   hintComment("on a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; do not commit it.");
+
+  const pathMode = parsed["no-path"]
+    ? "skip"
+    : parsed.path
+      ? "yes"
+      : process.stdin.isTTY
+        ? "prompt"
+        : "manual";
+  const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath() });
+
+  // Use the exact invocation form that works in this process's setup (see
+  // src/lib/invocation.js), or the short form when PATH setup succeeded:
+  // ~/.local/bin/yaleb is genuinely on PATH, so `yaleb` is runnable.
+  const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
+  const configArg = shellQuote(configPath);
+  const nextSteps = [
+    { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
+    { comment: "check status:", command: `${cli} status --config ${configArg}` },
+    { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
+    {
+      comment: "search the index (replace 'belay' with your term):",
+      command: `${cli} search belay --config ${configArg}`,
+    },
+  ];
+
   hintSection("Next steps");
   printHints(nextSteps);
 }
