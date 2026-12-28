@@ -31,7 +31,10 @@ ${ITALIC}Usage:${RESET}
 
 ${ITALIC}Onboarding:${RESET}
   yaleb init [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
-  ${DIM}Creates config.json + data/ in dir, checks belay on PATH, prints key setup.${RESET}
+  ${DIM}Prompts on a TTY for the notes dir and state dir (config.json + data/),${RESET}
+  ${DIM}suggesting a location OUTSIDE the notes' git repo and confirming before${RESET}
+  ${DIM}keeping derived files inside any other git repo (vault-footgun guard).${RESET}
+  ${DIM}Non-interactive runs skip the prompts; flags win and only warn.${RESET}
   ${DIM}--path adds yaleb to PATH without prompting; --no-path skips PATH setup.${RESET}
 
 ${ITALIC}Commands:${RESET}

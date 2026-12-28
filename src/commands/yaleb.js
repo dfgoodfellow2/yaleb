@@ -97,6 +97,16 @@ export const HELP = `
     yaleb surface list [--config <path>] [--json]
     yaleb surface remove <name-or-root> [--config <path>] [--json]
 
+  ${ITALIC}Init (onboarding + vault-footgun guard):${RESET}
+    \`yaleb init\` on a TTY prompts for the notes directory and where
+    config.json + data/ should live. When the notes dir is inside a git repo
+    (e.g. an Obsidian vault), it suggests a state dir OUTSIDE that repo —
+    config.json, data/, and the .belay-secrets store are derived files that
+    would churn the notes' git backups — and requires an explicit
+    "keep this location? [y/N]" confirm before writing inside any git repo
+    other than Yaleb's own. Non-interactive runs (no TTY, --json, or
+    --data-dir) never prompt: flags win and the suggestions are skipped.
+
   ${ITALIC}Subcommands:${RESET}
     status                      Per-table counts + latest data date (GET /status)
     topics                      Discoverability digest (GET /topics): every kind

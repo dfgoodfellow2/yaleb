@@ -924,3 +924,127 @@ test("yaleb init PATH helpers: confirm parsing, PATH membership, and manual hint
     "# add to PATH manually: ln -s /abs/bin/yaleb.js ~/.local/bin/yaleb   (or: npm link)"
   );
 });
+
+// ---------------------------------------------------------------------------
+// 9. yaleb init — vault-footgun guard (repo detection, state suggestion, flags)
+// ---------------------------------------------------------------------------
+
+function gitInit(dir) {
+  return new Promise((resolve, reject) => {
+    execFile("git", ["init", "-q", dir], (err, stdout, stderr) => {
+      if (err) reject(new Error(`git init failed: ${stderr}`));
+      else resolve(stdout);
+    });
+  });
+}
+
+test("init repo-detection + state suggestion helpers keep derived state outside a git-backed vault", async (t) => {
+  const {
+    findGitRepoRoot,
+    suggestStateDir,
+    stateInOtherGitRepo,
+  } = await import("../src/commands/init.js");
+
+  const root = await makeDir(t, "yaleb-gitdetect-");
+  const cwd = path.join(root, "cwd");
+  const home = path.join(root, "home");
+  const plainNotes = path.join(root, "plain-notes");
+  const vault = path.join(root, "vault");
+  await fs.mkdir(cwd, { recursive: true });
+  await fs.mkdir(home, { recursive: true });
+  await fs.mkdir(plainNotes, { recursive: true });
+  await fs.mkdir(vault, { recursive: true });
+  await gitInit(vault);
+  const nested = path.join(vault, "projects", "notes");
+  await fs.mkdir(nested, { recursive: true });
+
+  assert.equal(findGitRepoRoot(plainNotes), null, "non-git notes dir");
+  assert.equal(findGitRepoRoot(nested), vault, "walk up for .git");
+  assert.equal(suggestStateDir(plainNotes, cwd, home), cwd, "non-git notes suggest cwd");
+
+  const suggested = suggestStateDir(nested, cwd, home);
+  assert.equal(suggested, path.join(root, "yaleb-state"), "git-backed notes suggest sibling state dir");
+  assert.notEqual(findGitRepoRoot(suggested), vault, "suggestion is outside the notes git repo");
+  assert.equal(stateInOtherGitRepo(vault, path.join(vault, "data"), null), vault);
+  assert.equal(stateInOtherGitRepo(suggested, path.join(suggested, "data"), null), null);
+  assert.equal(stateInOtherGitRepo(PACKAGE_ROOT, path.join(PACKAGE_ROOT, "data")), null, "yaleb's own repo is allowed");
+
+  // When the repo sits directly under home, the fallback is ~/yaleb-state.
+  const homeVault = path.join(home, "Brain");
+  await fs.mkdir(homeVault, { recursive: true });
+  await gitInit(homeVault);
+  assert.equal(suggestStateDir(homeVault, homeVault, home), path.join(home, "yaleb-state"));
+});
+
+test("init interactive dir resolver: rejects non-dirs and requires explicit confirm for in-repo state", async (t) => {
+  const { resolveInteractiveDirs } = await import("../src/commands/init.js");
+  const root = await makeDir(t, "yaleb-resolver-");
+  const vault = path.join(root, "vault");
+  await fs.mkdir(vault, { recursive: true });
+  await gitInit(vault);
+
+  // Invalid notes dir -> re-prompt; in-repo state with "n" -> re-prompt;
+  // accepting the suggested outside location ends the loop.
+  const answers = [
+    path.join(vault, "does-not-exist"),
+    vault,
+    vault, // in-repo state dir triggers guard
+    "n", // decline -> re-prompt Prompt 2
+    "", // accept suggestion (outside the notes git repo)
+  ];
+  const prompts = [];
+  const emitted = { text: [], error: [], warning: [] };
+  const emit = {
+    text: (m) => emitted.text.push(m),
+    error: (m) => emitted.error.push(m),
+    warning: (m) => emitted.warning.push(m),
+  };
+  const dirs = await resolveInteractiveDirs({
+    cwd: vault,
+    home: path.join(root, "home"),
+    notesDefault: vault,
+    askQuestion: async (prompt) => {
+      prompts.push(prompt);
+      return answers.shift() ?? "";
+    },
+    emit,
+  });
+  assert.equal(dirs.notesDir, vault);
+  assert.equal(dirs.stateDir, path.join(root, "yaleb-state"));
+  assert.ok(prompts[0].startsWith("Directory containing your notes ["));
+  assert.ok(prompts.some((p) => p.startsWith("Where should config + data live? [suggested: ")));
+  assert.ok(prompts.includes("keep this location? [y/N] "), "guard confirm required");
+  assert.ok(emitted.text.some((m) => m.includes("derived files")), "explanatory line printed");
+  assert.ok(emitted.warning.some((m) => m.includes("churn in that repo's backups")));
+  assert.equal(emitted.error.length, 1, "one invalid-dir re-prompt");
+
+  // Explicit "y" at the guard keeps the in-repo location.
+  const keptAnswers = [vault, vault, "y"];
+  const kept = await resolveInteractiveDirs({
+    cwd: vault,
+    notesDefault: vault,
+    askQuestion: async () => keptAnswers.shift() ?? "",
+    emit,
+  });
+  assert.equal(kept.stateDir, vault, "explicit confirm wins");
+});
+
+test("yaleb init non-interactive --data-dir inside notes git repo works (flags win, warn only)", async (t) => {
+  const root = await makeDir(t, "yaleb-footgun-flags-");
+  const notes = path.join(root, "vault");
+  const state = path.join(root, "state");
+  await fs.mkdir(notes, { recursive: true });
+  await gitInit(notes);
+
+  const result = await runCli(
+    ["init", state, "--notes-dir", notes, "--data-dir", path.join(notes, "data"), "--json"]
+  );
+  assert.equal(result.code, 0, `flags must win: ${result.stderr}`);
+  const report = parseJson(result, "non-interactive in-repo data-dir");
+  assert.equal(report.config_data.brain_root, notes);
+  assert.equal(report.data_dir, path.join(notes, "data"));
+  assert.equal(report.config_data.db_path, path.join(notes, "data", "index.db"));
+  assert.equal((await fs.stat(path.join(notes, "data"))).isDirectory(), true);
+  await assert.rejects(() => fs.access(path.join(notes, "config.json")), "config stays in --data-dir's parent");
+  assert.match(result.stderr, /churn in that repo's backups/, "non-blocking warning on stderr");
+});

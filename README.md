@@ -13,19 +13,29 @@ Prerequisites:
 Every command in this document uses `node bin/yaleb.js <verb>` from this checkout. Optionally run `npm link` once for a global `yaleb` command and shorten invocations to `yaleb <verb>`; the examples below stay in the `node bin/yaleb.js` form throughout.
 
 ```sh
-node bin/yaleb.js init /path/to/your/notes
+node bin/yaleb.js init /path/to/your/notes                  # TTY prompts pick notes dir + state dir
 belay secrets init                                          # once, per user — BEFORE the first --apply
-node bin/yaleb.js build --config /path/to/your/notes/config.json --apply
-node bin/yaleb.js status --config /path/to/your/notes/config.json
-node bin/yaleb.js topics --config /path/to/your/notes/config.json
-node bin/yaleb.js ask '*' '*' --config /path/to/your/notes/config.json --json
-node bin/yaleb.js search upsert_for --config /path/to/your/notes/config.json --json
-node bin/yaleb.js brief --config /path/to/your/notes/config.json
+node bin/yaleb.js build --config /path/to/yaleb-state/config.json --apply
+node bin/yaleb.js status --config /path/to/yaleb-state/config.json
+node bin/yaleb.js topics --config /path/to/yaleb-state/config.json
+node bin/yaleb.js ask '*' '*' --config /path/to/yaleb-state/config.json --json
+node bin/yaleb.js search upsert_for --config /path/to/yaleb-state/config.json --json
+node bin/yaleb.js brief --config /path/to/yaleb-state/config.json
 ```
 
 `belay secrets init` prompts for a passphrase and provisions the per-user `.belay-secrets` store required by the `plain` + fields-only backend. Run it where `belay run` will resolve the store — the directory holding your `config.json`, or a shared ancestor carrying a `.belay-audit`, `.belay-policy`, or `.git` marker — **before** the first `build --apply`. Without an unlocked secrets store, Belay refuses the run with **`E_SECRET_MISSING`** (an environment provisioning failure, never a silent plaintext fallback). On a headless host, set `belay_secrets_key_file` in the config to an owner-only (`0600`) passphrase file so `belay run --secrets-key-file` can unlock the store without a prompt. See [Trust, `.belay-audit`, and secrets](#trust-belay-audit-and-secrets) for the full story.
 
-`node bin/yaleb.js init [dir]` writes `<dir>/config.json`, creates `<dir>/data/`, points `program` and `synonyms_file` at this package, and checks the Belay binaries on `PATH`. Use `--notes-dir` and `--data-dir` to separate the vault from the derived index. It also prints the same `belay secrets init` and passphrase-file guidance.
+### `init` — onboarding and the vault-footgun guard
+
+On a TTY, `node bin/yaleb.js init [dir]` prompts:
+
+1. `Directory containing your notes [current directory]:` — the vault root (`brain_root`); must exist and be a directory.
+2. `Where should config + data live? [suggested: <state-dir>]:` — where `config.json` and `data/` are written. If the notes dir is **not** inside a git repo, the suggestion is the current directory. If it **is** inside a git repo (a typical Obsidian vault), the suggestion is a sibling `yaleb-state` directory **outside** that repo (or `~/yaleb-state` when the repo's parent is home), with the note `# config + data are derived files — keep them out of your notes' git repo`.
+3. `Add yaleb to your PATH? [y/N]` — the existing PATH confirm.
+
+**Why the guard:** `config.json`, `data/`, and the `.belay-secrets` store are derived, disposable files. Running `yaleb init` from inside a git-backed vault drops them into the notes' repo, so the vault's backups start committing index churn. Before accepting a location inside *any* git repo other than Yaleb's own checkout, init prints a warning about churn in that repo's backups and asks `keep this location? [y/N]`; answering anything but `y`/`yes` re-prompts for the state dir.
+
+**Non-interactive runs** (no TTY, `--json`, or an explicit `--data-dir`) never prompt: the existing `[dir]`, `--notes-dir`, and `--data-dir` flags behave as before (flags win), the outside-repo suggestions are skipped, and an in-repo state dir prints only a warning on stderr. In all modes init points `program` and `synonyms_file` at this package, checks the Belay binaries on `PATH`, and prints the `belay secrets init` and passphrase-file guidance.
 
 `node bin/yaleb.js build` without `--apply` is a pure dry-run: it reports what WOULD be extracted and writes nothing. `--apply` writes the JSONL streams, ingests them through a checked Belay program, purges stale keys, compares the resulting db against a fresh extraction, and atomically swaps the new index into place.
 

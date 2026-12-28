@@ -1,9 +1,18 @@
 // `yaleb init [dir]` — onboarding for a new user.
 //
-// Writes <dir>/config.json and creates <dir>/data/, points `program` and
-// `synonyms_file` at the installed Yaleb package, checks that Belay is on PATH,
-// and prints the secrets + first-build guidance. Never reads or copies any
-// user's existing notes, config, or secrets.
+// Writes <state-dir>/config.json and creates <state-dir>/data/, points `program`
+// and `synonyms_file` at the installed Yaleb package, checks that Belay is on
+// PATH, and prints the secrets + first-build guidance. Never reads or copies
+// any user's existing notes, config, or secrets.
+//
+// Interactive (TTY) runs prompt for the notes directory and where config +
+// data should live. When the notes dir is inside a git repo (the vault
+// footgun), the suggested state dir is OUTSIDE that repo — config.json, data/,
+// and the .belay-secrets store are derived files that would churn the notes'
+// git backups. Choosing a location inside any git repo other than Yaleb's own
+// requires an explicit confirm (`keep this location? [y/N]`); declining
+// re-prompts for a state dir. Non-interactive runs never prompt: flags win,
+// and an in-repo state dir only produces a warning on stderr.
 //
 // PATH setup is confirm-gated: interactive TTY runs offer `Add yaleb to your
 // PATH? [y/N]` after the secrets guidance and before the next-steps hints;
@@ -56,6 +65,131 @@ function expandHome(value) {
     return path.join(home, value.slice(2));
   }
   return value;
+}
+
+// Walk up from `start` looking for a .git marker (directory or worktree file).
+// Returns the repo root, or null when `start` is not inside a git repo.
+export function findGitRepoRoot(start) {
+  let dir = path.resolve(start);
+  while (true) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+function yalebRepoRoot() {
+  return findGitRepoRoot(PACKAGE_ROOT);
+}
+
+// Suggest where config.json + data/ should live:
+//   - notes dir outside any git repo -> current directory
+//   - notes dir inside a git repo    -> a sibling `yaleb-state` OUTSIDE that
+//     repo (falling back to ~/yaleb-state when the repo sits directly under
+//     home or root). Avoids landing inside an unrelated enclosing git repo.
+export function suggestStateDir(notesDir, cwd = process.cwd(), home = homeDir()) {
+  const resolvedCwd = path.resolve(cwd);
+  const notesRoot = findGitRepoRoot(notesDir);
+  if (!notesRoot) return resolvedCwd;
+
+  const ownRoot = yalebRepoRoot();
+  let parent = path.dirname(notesRoot);
+  while (parent !== path.dirname(parent)) {
+    const enclosing = findGitRepoRoot(parent);
+    if (!enclosing || enclosing === ownRoot) {
+      const candidate = path.join(parent, "yaleb-state");
+      if (findGitRepoRoot(candidate) !== notesRoot) return candidate;
+    }
+    parent = path.dirname(parent);
+  }
+  return path.join(path.resolve(home), "yaleb-state");
+}
+
+// Non-null git repo root when either state path would live inside a git repo
+// other than Yaleb's own checkout (the footgun guard's predicate).
+export function stateInOtherGitRepo(
+  stateDir,
+  dataDir = stateDir,
+  ownRoot = yalebRepoRoot()
+) {
+  for (const dir of [stateDir, dataDir]) {
+    const root = findGitRepoRoot(dir);
+    if (root && root !== ownRoot) return root;
+  }
+  return null;
+}
+
+async function ask(rl, prompt) {
+  try {
+    return await rl.question(prompt);
+  } catch {
+    return null; // stdin closed / cancelled
+  }
+}
+
+// Interactive notes-dir + state-dir selection. `askQuestion` and `emit` are
+// injectable so the flow can be driven by a PTY or a unit test. Returns null
+// on cancelled stdin.
+export async function resolveInteractiveDirs({
+  cwd = process.cwd(),
+  home = homeDir(),
+  notesDefault = cwd,
+  askQuestion,
+  emit = { text, error, warning },
+}) {
+  let notesDir = null;
+  while (notesDir === null) {
+    const label =
+      path.resolve(notesDefault) === path.resolve(cwd)
+        ? "current directory"
+        : notesDefault;
+    const answer = await askQuestion(`Directory containing your notes [${label}]: `);
+    if (answer === null) return null;
+    const candidate = path.resolve(cwd, expandHome(String(answer).trim()) || notesDefault);
+    let isDirectory = false;
+    try {
+      isDirectory = fs.statSync(candidate).isDirectory();
+    } catch {
+      // Missing path — reported below.
+    }
+    if (isDirectory) {
+      notesDir = candidate;
+    } else {
+      emit.error(`Not a directory: ${candidate} — try again`);
+    }
+  }
+
+  const notesRoot = findGitRepoRoot(notesDir);
+  const suggested = suggestStateDir(notesDir, cwd, home);
+  const ownRoot = yalebRepoRoot();
+  if (notesRoot) {
+    emit.text("# config + data are derived files — keep them out of your notes' git repo");
+  }
+
+  let stateDir = null;
+  while (stateDir === null) {
+    const answer = await askQuestion(
+      `Where should config + data live? [suggested: ${suggested}]: `
+    );
+    if (answer === null) return null;
+    const candidate = path.resolve(cwd, expandHome(String(answer).trim()) || suggested);
+    const repoRoot = stateInOtherGitRepo(candidate, path.join(candidate, "data"), ownRoot);
+    if (!repoRoot) {
+      stateDir = candidate;
+      break;
+    }
+    emit.warning(
+      `derived files (config.json, data/, .belay-secrets) inside git repo ${repoRoot} ` +
+        `would create churn in that repo's backups`
+    );
+    const confirm = await askQuestion("keep this location? [y/N] ");
+    if (confirm === null) return null;
+    if (isYesAnswer(confirm)) stateDir = candidate;
+    // Otherwise re-prompt Prompt 2; the suggestion stays available.
+  }
+
+  return { notesDir, stateDir, suggested, notesRoot };
 }
 
 // Absolute path to this package's executable JS entrypoint, independent of how
@@ -165,7 +299,7 @@ function setupAlias(absBin, rcPath, rcDisplay, emit) {
   return { aliasLine, rcPath, appended: true };
 }
 
-async function setupPath({ mode, absBin, quiet = false }) {
+async function setupPath({ mode, absBin, quiet = false, rl = null }) {
   const emit = quiet
     ? { text() {}, hintCommand() {}, hintComment() {}, success() {}, warning() {} }
     : { text, hintCommand, hintComment, success, warning };
@@ -177,14 +311,15 @@ async function setupPath({ mode, absBin, quiet = false }) {
   }
 
   if (mode === "prompt") {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const ownRl = !rl;
+    const line = rl || readline.createInterface({ input: process.stdin, output: process.stdout });
     let answer = "";
     try {
-      answer = await rl.question("Add yaleb to your PATH? [y/N] ");
+      answer = await line.question("Add yaleb to your PATH? [y/N] ");
     } catch {
       answer = "";
     } finally {
-      rl.close();
+      if (ownRl) line.close();
     }
     if (!isYesAnswer(answer)) {
       emit.text(manualPathInstruction(absBin));
@@ -248,10 +383,16 @@ export async function init(args) {
     text(`
   ${CYAN}yaleb init${RESET} [dir] [--notes-dir <path>] [--data-dir <path>] [--json] [--path] [--no-path]
 
-  Create config.json + data/ in [dir] (defaults to the current directory).
-  --notes-dir   Vault root to index (defaults to [dir])
-  --data-dir    Derived index directory (defaults to [dir]/data)
-  --json        Emit a JSON report
+  Interactive (TTY): prompt for the notes directory and where config + data
+  live. If the notes dir is inside a git repo, suggest a state dir OUTSIDE it
+  (derived files inside the notes' git repo churn its backups) and require an
+  explicit confirm to keep an in-repo location.
+  Non-interactive (no TTY, --json, or --data-dir): no prompts — flags win;
+  [dir] (default cwd) holds config.json + data/, and the outside-repo
+  suggestions are skipped (an in-repo location only prints a warning).
+  --notes-dir   Vault root to index (default: [dir] or cwd / prompt)
+  --data-dir    Derived index directory (default: <state dir>/data)
+  --json        Emit a JSON report (never prompts)
   --path        Add yaleb to PATH without prompting (~/.local/bin symlink, rc alias fallback)
   --no-path     Skip PATH setup silently
 `);
@@ -266,40 +407,153 @@ export async function init(args) {
   }
 
   const useJson = Boolean(parsed.json);
-  const targetDir = path.resolve(parsed._positionals[0] || process.cwd());
-  const notesDir = parsed["notes-dir"] ? path.resolve(targetDir, parsed["notes-dir"]) : targetDir;
-  const dataDir = parsed["data-dir"] ? path.resolve(targetDir, parsed["data-dir"]) : path.join(targetDir, "data");
+  const cwd = process.cwd();
+  const ownRoot = yalebRepoRoot();
+  const interactive = Boolean(process.stdin.isTTY && !useJson && !parsed["data-dir"]);
+  let rl = null;
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  fs.mkdirSync(dataDir, { recursive: true });
+  try {
+    let targetDir = path.resolve(parsed._positionals[0] || cwd);
+    let dataDir = parsed["data-dir"]
+      ? path.resolve(targetDir, parsed["data-dir"])
+      : path.join(targetDir, "data");
+    let notesDir = parsed["notes-dir"] ? path.resolve(targetDir, parsed["notes-dir"]) : targetDir;
 
-  const configPath = path.join(targetDir, "config.json");
-  const config = {
-    brain_root: notesDir,
-    program: path.join(PACKAGE_ROOT, "backend", "records.belay"),
-    db_path: relConfigPath(targetDir, path.join(dataDir, "index.db")),
-    ingest_jsonl: relConfigPath(targetDir, path.join(dataDir, "records.jsonl")),
-    index_surfaces: [],
-    synonyms_file: path.join(PACKAGE_ROOT, "synonyms.json"),
-    belay_bin: "belay",
-    belay_db_bin: "belay-db",
-  };
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
+    if (interactive) {
+      rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const notesDefault = parsed["notes-dir"]
+        ? notesDir
+        : parsed._positionals[0]
+          ? targetDir
+          : cwd;
+      const dirs = await resolveInteractiveDirs({
+        cwd,
+        notesDefault,
+        askQuestion: (prompt) => ask(rl, prompt),
+        emit: { text, error, warning },
+      });
+      if (!dirs) {
+        error("init cancelled (stdin closed)");
+        process.exitCode = 1;
+        return;
+      }
+      notesDir = dirs.notesDir;
+      targetDir = dirs.stateDir;
+      dataDir = path.join(targetDir, "data");
+    } else {
+      const repoRoot = stateInOtherGitRepo(targetDir, dataDir, ownRoot);
+      if (repoRoot) {
+        warning(
+          `derived files (config.json, data/, .belay-secrets) inside git repo ${repoRoot} ` +
+            `would create churn in that repo's backups; prefer a state dir outside it`
+        );
+      }
+    }
 
-  const belayOnPath = binaryAvailable("belay");
-  const belayDbOnPath = binaryAvailable("belay-db");
-  const goOnPath = binaryAvailable("go");
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
 
-  const secretsGuidance =
-    "Run `belay secrets init` once (fields-only seal key for records.owner_note). " +
-    "On a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; " +
-    "do not commit it.";
+    const configPath = path.join(targetDir, "config.json");
+    const config = {
+      brain_root: notesDir,
+      program: path.join(PACKAGE_ROOT, "backend", "records.belay"),
+      db_path: relConfigPath(targetDir, path.join(dataDir, "index.db")),
+      ingest_jsonl: relConfigPath(targetDir, path.join(dataDir, "records.jsonl")),
+      index_surfaces: [],
+      synonyms_file: path.join(PACKAGE_ROOT, "synonyms.json"),
+      belay_bin: "belay",
+      belay_db_bin: "belay-db",
+    };
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
 
-  if (useJson) {
-    const pathMode = parsed["no-path"] ? "skip" : parsed.path ? "yes" : "skip";
-    const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), quiet: true });
-    // Exact invocation form that works in this process's setup, unless PATH
-    // setup just verified the short form (see src/lib/invocation.js).
+    const belayOnPath = binaryAvailable("belay");
+    const belayDbOnPath = binaryAvailable("belay-db");
+    const goOnPath = binaryAvailable("go");
+
+    const secretsGuidance =
+      "Run `belay secrets init` once (fields-only seal key for records.owner_note). " +
+      "On a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; " +
+      "do not commit it.";
+
+    if (useJson) {
+      const pathMode = parsed["no-path"] ? "skip" : parsed.path ? "yes" : "skip";
+      const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), quiet: true });
+      // Exact invocation form that works in this process's setup, unless PATH
+      // setup just verified the short form (see src/lib/invocation.js).
+      const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
+      const configArg = shellQuote(configPath);
+      const nextSteps = [
+        { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
+        { comment: "check status:", command: `${cli} status --config ${configArg}` },
+        { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
+        {
+          comment: "search the index (replace 'belay' with your term):",
+          command: `${cli} search belay --config ${configArg}`,
+        },
+      ];
+
+      json({
+        success: belayOnPath,
+        version: VERSION,
+        config: configPath,
+        config_data: config,
+        data_dir: dataDir,
+        belay_on_path: belayOnPath,
+        belay_db_on_path: belayDbOnPath,
+        go_on_path: goOnPath,
+        path_setup: pathResult,
+        ...(belayOnPath
+          ? { secrets: secretsGuidance, next_steps: nextSteps.map((s) => s.command) }
+          : {
+              error:
+                `belay not found on PATH; install Belay from ${BELAY_INSTALL_DOCS} ` +
+                `(release binaries: belay, belay-db) and re-run yaleb init`,
+              install_docs: BELAY_INSTALL_DOCS,
+            }),
+      });
+      if (!belayOnPath) process.exitCode = 1;
+      return;
+    }
+
+    header(`Yaleb init (v${VERSION})`);
+    item("Config", configPath);
+    item("Notes (brain_root)", notesDir);
+    item("Data dir", dataDir);
+    item("Program", config.program);
+    item("belay on PATH", belayOnPath ? "yes" : "NO");
+    item("belay-db on PATH", belayDbOnPath ? "yes" : "NO");
+    item("go on PATH (gojson foreign)", goOnPath ? "yes" : "NO");
+
+    if (!belayOnPath) {
+      section("Belay is required");
+      error(
+        `belay not found on PATH. Install the Belay release binaries (belay, belay-db) ` +
+          `from ${BELAY_INSTALL_DOCS}, then re-run yaleb init.`
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    success(`Created ${configPath} and ${dataDir}`);
+    hintSection("Secrets setup");
+    hintComment("run once (fields-only seal key for records.owner_note):");
+    hintCommand("belay secrets init");
+    hintComment(
+      "on a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; do not commit it."
+    );
+
+    const pathMode = parsed["no-path"]
+      ? "skip"
+      : parsed.path
+        ? "yes"
+        : process.stdin.isTTY
+          ? "prompt"
+          : "manual";
+    const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath(), rl });
+
+    // Use the exact invocation form that works in this process's setup (see
+    // src/lib/invocation.js), or the short form when PATH setup succeeded:
+    // ~/.local/bin/yaleb is genuinely on PATH, so `yaleb` is runnable.
     const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
     const configArg = shellQuote(configPath);
     const nextSteps = [
@@ -312,78 +566,9 @@ export async function init(args) {
       },
     ];
 
-    json({
-      success: belayOnPath,
-      version: VERSION,
-      config: configPath,
-      config_data: config,
-      data_dir: dataDir,
-      belay_on_path: belayOnPath,
-      belay_db_on_path: belayDbOnPath,
-      go_on_path: goOnPath,
-      path_setup: pathResult,
-      ...(belayOnPath
-        ? { secrets: secretsGuidance, next_steps: nextSteps.map((s) => s.command) }
-        : {
-            error:
-              `belay not found on PATH; install Belay from ${BELAY_INSTALL_DOCS} ` +
-              `(release binaries: belay, belay-db) and re-run yaleb init`,
-            install_docs: BELAY_INSTALL_DOCS,
-          }),
-    });
-    if (!belayOnPath) process.exitCode = 1;
-    return;
+    hintSection("Next steps");
+    printHints(nextSteps);
+  } finally {
+    if (rl) rl.close();
   }
-
-  header(`Yaleb init (v${VERSION})`);
-  item("Config", configPath);
-  item("Notes (brain_root)", notesDir);
-  item("Data dir", dataDir);
-  item("Program", config.program);
-  item("belay on PATH", belayOnPath ? "yes" : "NO");
-  item("belay-db on PATH", belayDbOnPath ? "yes" : "NO");
-  item("go on PATH (gojson foreign)", goOnPath ? "yes" : "NO");
-
-  if (!belayOnPath) {
-    section("Belay is required");
-    error(
-      `belay not found on PATH. Install the Belay release binaries (belay, belay-db) ` +
-        `from ${BELAY_INSTALL_DOCS}, then re-run yaleb init.`
-    );
-    process.exitCode = 1;
-    return;
-  }
-
-  success(`Created ${configPath} and ${dataDir}`);
-  hintSection("Secrets setup");
-  hintComment("run once (fields-only seal key for records.owner_note):");
-  hintCommand("belay secrets init");
-  hintComment("on a headless host, set config.belay_secrets_key_file to a 0600 passphrase file; do not commit it.");
-
-  const pathMode = parsed["no-path"]
-    ? "skip"
-    : parsed.path
-      ? "yes"
-      : process.stdin.isTTY
-        ? "prompt"
-        : "manual";
-  const pathResult = await setupPath({ mode: pathMode, absBin: absBinPath() });
-
-  // Use the exact invocation form that works in this process's setup (see
-  // src/lib/invocation.js), or the short form when PATH setup succeeded:
-  // ~/.local/bin/yaleb is genuinely on PATH, so `yaleb` is runnable.
-  const cli = pathResult.succeeded ? "yaleb" : cliInvocation();
-  const configArg = shellQuote(configPath);
-  const nextSteps = [
-    { comment: "build the index:", command: `${cli} build --config ${configArg} --apply` },
-    { comment: "check status:", command: `${cli} status --config ${configArg}` },
-    { comment: "list topics:", command: `${cli} topics --config ${configArg}` },
-    {
-      comment: "search the index (replace 'belay' with your term):",
-      command: `${cli} search belay --config ${configArg}`,
-    },
-  ];
-
-  hintSection("Next steps");
-  printHints(nextSteps);
 }
