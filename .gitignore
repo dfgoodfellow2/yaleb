@@ -4,5 +4,6 @@ data/
 .belay-secrets.passphrase
 node_modules
 *.log
+!receipts/**/*.log
 *.db
 *.db.key*

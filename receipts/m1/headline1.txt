@@ -1,0 +1,7 @@
+headline: backend/records.belay
+  routes: 6 routes, 0 public, 0 public_write — no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted
+  world: demo — sandboxed gym (virtual filesystem, no network)
+  capabilities: database access (DbRead), print output (PrintCapability)
+  needs: no un-granted authority
+  laws: 0 laws declared
+  obligations: contract 1, law 0, field-claim-guard 0, runtime 8

@@ -1,0 +1,52 @@
+module probe_types exposing ()
+
+rows Records {
+  key: String key
+  kind: String
+  topic: String
+  date: String
+  author: String
+  text: String
+  source_path: String
+  summary: String?
+  owner_note: Secret<String>?
+}
+
+role Reader
+scope ReaderRows(id: Int) for Reader kind org
+
+type StatusDigest {
+  records: Int
+  links: Int
+  sessions: Int
+  latest_date: String
+}
+
+fn topic_latest(p: Principal<Reader>, topic: String) -> String
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  let dates: List<String> = [r.date for r in rows where r.topic == topic and is_positive(r.date.len())]
+  let m = dates.max()
+  dispatch m on Result {
+    when ok(d) { d }
+    when err(e) { "none" }
+  }
+}
+
+route GET /status
+  (p: Principal<Reader>, out: PrintCapability) -> StatusDigest
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  for row in rows {
+    when row.has(.owner_note) {
+      let _ = out.print(row.owner_note)
+    }
+  }
+  let dates: List<String> = [r.date for r in rows where is_positive(r.date.len())]
+  let m = dates.max()
+  let latest = dispatch m on Result {
+    when ok(d) { d }
+    when err(e) { "none" }
+  }
+  StatusDigest(records: rows.len(), links: 0, sessions: 0, latest_date: latest)
+}

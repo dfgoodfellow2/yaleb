@@ -1,0 +1,65 @@
+=== headline run 1 ===
+headline: backend/records.belay
+  routes: 6 routes, 0 public, 0 public_write — no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted
+  world: demo — sandboxed gym (virtual filesystem, no network)
+  capabilities: database access (DbRead), print output (PrintCapability)
+  needs: no un-granted authority
+  granted: trusted foreign go.json (granted by .belay-audit), trusted foreign go.sqlite (granted by .belay-audit)
+  laws: 0 laws declared
+  obligations: contract 1, law 0, field-claim-guard 0, runtime 8
+EXIT=0
+=== headline run 2 ===
+headline: backend/records.belay
+  routes: 6 routes, 0 public, 0 public_write — no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted
+  world: demo — sandboxed gym (virtual filesystem, no network)
+  capabilities: database access (DbRead), print output (PrintCapability)
+  needs: no un-granted authority
+  granted: trusted foreign go.json (granted by .belay-audit), trusted foreign go.sqlite (granted by .belay-audit)
+  laws: 0 laws declared
+  obligations: contract 1, law 0, field-claim-guard 0, runtime 8
+EXIT=0
+=== headline byte-identical check ===
+HEADLINE_BYTE_IDENTICAL=yes exits=0,0
+
+=== belay check backend/records.belay ===
+{"file":"backend/records.belay","decls":20,"ok":true,"route_law":"no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted","claims":[{"function":"min","claim":"ensures min(a, b) <= a and min(a, b) <= b","line":204,"col":15,"status":"proven","reason":"decided by the two-case total-order split (a < b, b <= a)"},{"function":"min","claim":"ensures min(a, b) == a or min(a, b) == b","line":204,"col":15,"status":"proven","reason":"decided by the two-case total-order split (a < b, b <= a)"},{"function":"min","claim":"ensures min(min(a, b), c) == min(a, min(b, c))","line":204,"col":15,"status":"proven","reason":"decided by the two-case total-order split (a < b, b <= a)"},{"function":"timeline","claim":"ensures at_most(10000, min(entries.len(), 10000))","line":204,"col":49,"status":"unproven","reason":"the trip count is symbolic and not decided by the z3-free interval prover; the runtime guard enforces it"}]}
+EXIT=0
+=== Reader route smokes ===
+=== /tmp/opencode/m1/belay run --route 'GET /status' backend/records.belay ===
+routes: 6 checked and dispatchable [GET /ask, GET /brief, GET /related, GET /status, GET /timeline, POST /ingest]
+mint: h=1 role=Reader user= org= write=0 exp=0
+StatusDigest{records: 0, links: 0, sessions: 0, latest_date: "none"}
+EXIT=0
+=== /tmp/opencode/m1/belay run --route 'GET /ask' --param kind=* --param topic=* backend/records.belay ===
+routes: 6 checked and dispatchable [GET /ask, GET /brief, GET /related, GET /status, GET /timeline, POST /ingest]
+mint: h=1 role=Reader user= org= write=0 exp=0
+[]
+EXIT=0
+=== /tmp/opencode/m1/belay run --route 'GET /brief' backend/records.belay ===
+routes: 6 checked and dispatchable [GET /ask, GET /brief, GET /related, GET /status, GET /timeline, POST /ingest]
+mint: h=1 role=Reader user= org= write=0 exp=0
+BriefDigest{counts: [:], latest_by_topic: []}
+EXIT=0
+=== /tmp/opencode/m1/belay run --route 'GET /related' --param from_path=docs/design-v1.md backend/records.belay ===
+routes: 6 checked and dispatchable [GET /ask, GET /brief, GET /related, GET /status, GET /timeline, POST /ingest]
+mint: h=1 role=Reader user= org= write=0 exp=0
+RelatedDigest{links: [], records: []}
+EXIT=0
+=== /tmp/opencode/m1/belay run --route 'GET /timeline' --param topic=design backend/records.belay ===
+routes: 6 checked and dispatchable [GET /ask, GET /brief, GET /related, GET /status, GET /timeline, POST /ingest]
+mint: h=1 role=Reader user= org= write=0 exp=0
+[]
+EXIT=0
+=== POST /ingest smoke (d) ===
+SKIPPED: no go.json foreign binary implementation exists in read-only belay repo at main 33a9bee (cmd/ contains belay, belay-db, belay-db-pg, auth-core, belay-net, foreign-demo; go.json appears only in tests/docs as a declaration fixture).
+=== headline byte-identical check ===
+HEADLINE_BYTE_IDENTICAL=yes exits=0,0
+NEW_HEADLINE:
+headline: backend/records.belay
+  routes: 6 routes, 0 public, 0 public_write — no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted
+  world: demo — sandboxed gym (virtual filesystem, no network)
+  capabilities: database access (DbRead), print output (PrintCapability)
+  needs: no un-granted authority
+  granted: trusted foreign go.json (granted by .belay-audit), trusted foreign go.sqlite (granted by .belay-audit)
+  laws: 0 laws declared
+  obligations: contract 1, law 0, field-claim-guard 0, runtime 8

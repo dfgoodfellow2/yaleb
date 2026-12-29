@@ -1,0 +1,8 @@
+module probe_trust exposing ()
+
+foreign trusted go.sqlite
+  (op: String) -> Row
+  engine: go.sqlite plain
+
+foreign trusted go.json
+  (raw: Tainted<String>) -> Row

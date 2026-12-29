@@ -1,0 +1,152 @@
+{
+  "applied": true,
+  "swapped": true,
+  "db": "/tmp/opencode/purgefix/rig/data/index.db",
+  "staging_db": "/tmp/opencode/purgefix/rig/data/index-build.db",
+  "built_at": "2026-12-28T02:37:06.948Z",
+  "marker": "/tmp/opencode/purgefix/rig/data/last-build",
+  "counts": {
+    "records": 15,
+    "links": 2,
+    "sessions": 1
+  },
+  "fuel": {
+    "computed": 107200,
+    "source": "auto"
+  },
+  "jsonl": {
+    "records": "/tmp/opencode/purgefix/rig/data/records.jsonl",
+    "links": "/tmp/opencode/purgefix/rig/data/links.jsonl",
+    "sessions": "/tmp/opencode/purgefix/rig/data/sessions.jsonl"
+  },
+  "ingested": {
+    "records": 15,
+    "links": 2,
+    "sessions": 1
+  },
+  "purged": 4,
+  "purgedKeys": {
+    "records": [
+      "projects/demo/multi-section.md#decisions#project",
+      "projects/demo/multi-section.md#decisions-2#project",
+      "projects/demo/multi-section.md#multi-section-note#project",
+      "projects/demo/multi-section.md#schema-design#project"
+    ],
+    "links": [],
+    "sessions": []
+  },
+  "batched": {
+    "calls": 4,
+    "ingestCalls": 3,
+    "purgeCalls": 1,
+    "chunks": {
+      "records": 1,
+      "links": 1,
+      "sessions": 1,
+      "purge": 1,
+      "purgeRecords": 1,
+      "purgeLinks": 0,
+      "purgeSessions": 0
+    },
+    "ingestWallMs": 560.2762929999999,
+    "purgeWallMs": 162.84972100000005,
+    "bodyWallMs": 723.1260139999999,
+    "callWallMs": [
+      {
+        "route": "POST /ingest/records",
+        "bodyBytes": 114107,
+        "wallMs": 210.72907299999997
+      },
+      {
+        "route": "POST /ingest/links",
+        "bodyBytes": 389,
+        "wallMs": 178.11810100000002
+      },
+      {
+        "route": "POST /ingest/sessions",
+        "bodyBytes": 381,
+        "wallMs": 171.4291189999999
+      },
+      {
+        "route": "POST /purge/records",
+        "bodyBytes": 229,
+        "wallMs": 162.84972100000005
+      }
+    ]
+  },
+  "wallMs": 3532.662839,
+  "convergence": {
+    "clean": true,
+    "verified": true,
+    "changed": 0,
+    "extra": 0,
+    "missing": 0,
+    "linksExtra": 0,
+    "sessionsExtra": 0
+  },
+  "binaries": {
+    "belay": "/tmp/opencode/r1314/belay",
+    "belayDb": "/tmp/opencode/r1314/belay-db",
+    "gojson": "/tmp/opencode/purgefix/rig/data/bin/gojson",
+    "builtFresh": [
+      "/tmp/opencode/purgefix/rig/data/bin/gojson"
+    ]
+  },
+  "compare": {
+    "records": {
+      "expected": 15,
+      "actual": 19,
+      "matched": 15,
+      "missing": [],
+      "extra": [
+        "projects/demo/multi-section.md#decisions#project",
+        "projects/demo/multi-section.md#decisions-2#project",
+        "projects/demo/multi-section.md#multi-section-note#project",
+        "projects/demo/multi-section.md#schema-design#project"
+      ],
+      "changed": []
+    },
+    "links": {
+      "expected": 2,
+      "actual": 2,
+      "matched": 2,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "sessions": {
+      "expected": 1,
+      "actual": 1,
+      "matched": 1,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verifyRecords": {
+      "expected": 15,
+      "actual": 15,
+      "matched": 15,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verifyLinks": {
+      "expected": 2,
+      "actual": 2,
+      "matched": 2,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verifySessions": {
+      "expected": 1,
+      "actual": 1,
+      "matched": 1,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verified": true,
+    "clean": true
+  }
+}

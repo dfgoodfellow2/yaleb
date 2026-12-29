@@ -1,0 +1,127 @@
+=== M1.2 per-table ingest — transcript ===
+Repo: <home>/Projects/Personal/belay-indexer, HEAD 7cab9bf8cd6747e4e2410a7c9f039fcbbceaf019, git status --porcelain: ?? .belay-audit, ?? .belay-secrets (no tracked modifications)
+Belay repo: <home>/Projects/Personal/belay @ 33a9bee31fd0dbd936b135b62bb2e8aadbf9b376
+
+=== VERB-SPELLING RECEIPTS ===
+1. Table-bound scoped-handle mint: `Records.scoped(p)` -> `DbTable<Records, BuilderRows, Write>`
+   - check/scope.go:1718-1744 (checkTableScopedMint), check/dbtable_test.go:26,41
+   - docs/GRAMMAR.md:3542-3548 (db.scoped surface), 1703-1716 check/scope.go
+2. Scoped-handle verb family (check/scope.go:1582-1687, error hint at 1684):
+   "available: rows, rows_since(t), row(id), count, update(id, row), insert(row), delete(id), narrow"
+   - docs/GRAMMAR.md:3546-3548: "The receiver surface is rows(), rows_since(t), row(id), count() and, on a write scope only, update(id, row) and delete(id). narrow() drops the Write bit and never changes S."
+   - FINDING: NO `upsert(...)` on the scoped handle (nor on DbScope). Family-complete per table is NOT true for upsert; insert/update/delete are the write surface.
+   - Closest correct surface per table (explicitly reported): table-bound handle `rows()` to find existing natural key, then `insert(typed_row)` when absent or `update(id, typed_row)` when present. Note update merges (cmd/belay-db/main.go:1195-1212) rather than native REPLACE-ALL-FIELDS.
+3. Raw keyed family `db.upsert_for(p, row)` / `db.row_for_key(p, key)` / `db.delete_for_key(p, key)`:
+   - docs/BUILTINS.md:188,195; docs/GRAMMAR.md:3560-3563, 4571-4588; interp/gym.go:1431-1461
+   - interp/rowstore.go:204-234 (dbTableFor): table-unbound `db.` verbs resolve from the row's `Table` tag (line 1449-1453 interp/gym.go); untagged rows are ambiguous when 3 schemas are declared -> E_RUNTIME-1 hint "mint a table-bound scope: `Notes.scoped(p)` — the handle carries its table".
+4. Typed record constructor from Row named fields: `Records(key: r.key, kind: r.kind, ...)` (memberwise named args, sets `RowValue.Table = strings.ToLower(schema.Name)`):
+   - interp/records.go:100-145 (evalRowsConstruction), docs/GRAMMAR.md:4450-4454
+   - Pattern: scratch/m1/probe_map2.belay, testdata/redteam/report_stage, check/foreign_taint_test.go (referred by brief), check/insert_test.go:33-34
+5. Fail-closed unknown table: `Result.err(DbError.denied)` in `Result<Row, DbError>`; `when c1 { ... } else when c2 { ... } else { ... }` chains: docs/GRAMMAR.md:268-275; `Result.err(Enum.case)`: check/result_test.go:206-230.
+6. Optional field guard: `when r.has(.field)` on Row: check/rows_nullable_test.go:14, 89, 270; docs/GRAMMAR.md:4553-4569.
+
+=== NOTES ===
+- /tmp/opencode/m25/gojson (M2.5) currently validates raw JSON strictly against the Records schema only (tools/gojson/main.go:37-46, mapRecord at 124-168); CLI golden JSONL streams include `table` + per-table fields (from_path/to_path/rel, agent/summary). Gate 3 links/sessions records will require a table-aware mapper; investigate during gate run.
+
+=== GATE 1: belay check --headline backend/records.belay x2 ===
+EXIT1=0 EXIT2=0 HEADLINE_BYTE_IDENTICAL=yes
+routes: 6 routes, 0 public, 0 public_write — no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted
+capabilities: database access (DbRead), print output (PrintCapability)  [UNCHANGED vs scratch/m1/trusted_gates.txt]
+needs: no un-granted authority
+granted: trusted foreign go.json (granted by .belay-audit), trusted foreign go.sqlite (granted by .belay-audit)
+obligations: contract 1, law 0, field-claim-guard 0, runtime 10  [was runtime 8: +2 nullable has-guard obligations in map_records/map_sessions]
+
+=== GATE 2: belay check backend/records.belay ===
+EXIT=0 decls=25 ok=true
+
+=== FINISH PASS (deepseek-v4-pro) ===
+Start: 2026-12-25, model deepseek-v4-pro, subagent finish-lane.
+Repo: <home>/Projects/Personal/belay-indexer, HEAD 7cab9bf8cd6747e4e2410a7c9f039fcbbceaf019.
+Binaries: /tmp/opencode/m1/belay, /tmp/opencode/m25/gojson, /tmp/opencode/m25/belay-db.
+Tracked-dirty pre-check: only backend/records.belay modified (the prior lane's rewrite); untracked .belay-audit/.belay-secrets + scratch/m1/m12_* transcripts. OK to proceed.
+
+IMPROVEMENT: replace check-then-write with db.upsert_for(p, <mapped record>) in the three upsert_* bodies (native REPLACE-all-fields; table resolves from the typed constructor's Table tag). map_* constructors kept verbatim.
+
+--- IMPROVEMENT RESULT: native tagged upsert_for WON ---
+The three upsert_* bodies now call `db.upsert_for(p, <mapped record>)`; map_* constructors kept verbatim (they name every present field and carry the Table tag via `Records(...)`/`Links(...)`/`Sessions(...)`). Signatures gained `db: DbRead`; the route passes `db`. check accepts the tagged upsert_for (no run refusal), so the check-then-write merge version is NOT needed. No fallback.
+
+--- GATE 1: belay check --headline backend/records.belay x2 ---
+EXIT1=0 EXIT2=0 HEADLINE_BYTE_IDENTICAL=yes
+capabilities: database access (DbRead), print output (PrintCapability)  [UNCHANGED]
+granted: trusted foreign go.json, trusted foreign go.sqlite  [UNCHANGED]
+obligations: contract 1, law 0, field-claim-guard 0, runtime 10  [UNCHANGED]
+
+--- GATE 2: belay check backend/records.belay ---
+EXIT=0 decls=25 ok=true  (min/timeline claims unchanged: 3 proven, 1 unproven-trip-count)
+
+--- GATE 3: per-table e2e (go.sqlite engine + throwaway secrets store) ---
+NOTE: gate 3 maps the REAL go.sqlite engine (`--foreign go.sqlite=/tmp/opencode/m25/belay-db`), which needs the db seal key for the Secret<String>? field. The owner's .belay-secrets is human-owned (passphrase unknown to the lane); I must not invoke `belay secrets`. So I ran gate 3 in a throwaway git repo (/tmp/opencode/gate3) with a COPY of backend/records.belay + .belay-audit and a FRESH .belay-secrets (my own test passphrase, via a tiny secretsstore.Init helper); db.key auto-generated on first sealed use. The program under test is byte-identical to backend/records.belay. Gate 1/2/4 use the repo directly (scratch db, no secrets).
+
+3(a) per-table ingest, each exit 0 with id:
+  records: Row{author:"ada", date:"2026-12-25", id:1, key:"projects/agent-records-indexer/README.md#seed#record", kind:"note", org:., owner:., source_path:"projects/agent-records-indexer/README.md", summary:"seed note", text:"INDEX, dont replace", topic:"agent-records-indexer"}
+  links:   Row{from_path:"a", id:1, key:"a#b#rel", org:., owner:., rel:"rel", to_path:"b"}
+  sessions: Row{agent:"ada", date:"2026-12-25", id:1, key:"p#s1", org:., owner:., source_path:"p", summary:"session summary"}
+
+3(b) CONVERGENCE PROOF (native REPLACE closes the nullable stale-field trap) — VERBATIM:
+  ingest key WITH summary:
+    Row{author:"ada", date:"2026-12-25", id:1, key:"projects/agent-records-indexer/README.md#seed#record", kind:"note", org:., owner:., source_path:"projects/agent-records-indexer/README.md", summary:"seed note", text:"INDEX, dont replace", topic:"agent-records-indexer"}
+  ingest SAME key, summary FIELD OMITTED from JSON:
+    Row{author:"ada", date:"2026-12-25", id:1, key:"projects/agent-records-indexer/README.md#seed#record", kind:"note", org:., owner:., source_path:"projects/agent-records-indexer/README.md", text:"INDEX, dont replace", topic:"agent-records-indexer"}
+  read back via GET /ask kind=* topic=*:
+    [Row{author:"ada", date:"2026-12-25", id:1, key:"projects/agent-records-indexer/README.md#seed#record", kind:"note", org:., owner:., source_path:"projects/agent-records-indexer/README.md", text:"INDEX, dont replace", topic:"agent-records-indexer"}]
+  => id STAYS 1, summary is GONE (dropped, not stale-persisted). The merge version would retain summary:"seed note". REPLACE PROVEN.
+
+3(c) same-key re-ingest with changed text:
+  Row{..., id:1, ..., text:"INDEX, and UPDATE (changed)", ...}  => id unchanged, text updated. EXIT=0
+
+3(d) malformed record (unknown table "bogus") -> E_FOREIGN fail-closed, exit 4:
+  {"id":"E_FOREIGN-1","code":"E_FOREIGN","line":197,"col":11,"message":"foreign `go.json` failed: spawn or execution failed: exit status 1: gojson: go.json: control field \"table\" names an unknown table \"bogus\" (want records, links, or sessions)","hints":["the foreign exited non-zero or could not be executed"]}
+
+--- GATE 4: reader regression (scratch db, empty) ---
+GET /status: StatusDigest{records:0, links:0, sessions:0, latest_date:"none"} EXIT=0
+GET /ask kind=* topic=*: [] EXIT=0
+
+--- gojson table-aware mapper (gate 3 prerequisite, tools/gojson) ---
+The M2.5 gojson mapper was Records-only and refused links/sessions fields (from_path/to_path/rel, agent). Made it table-aware: the record carries a `table` control field ("records"|"links"|"sessions"), dispatched to the per-table schema (required+optional copied verbatim from records.belay §2); `table` is consumed for dispatch, never emitted; unknown/missing table and unknown fields refuse fail-closed. Testdata updated (table added), tests extended (per-table dispatch, unknown-table, links/sessions fail-closed). go test ./tools/gojson/ -> ok. Rebuilt /tmp/opencode/m25/gojson (declaration-only grant, so the binary hash change is fine).
+
+--- KNOWN ISSUE (pre-existing, out of scope, flagged for owner) ---
+GET /status route has `when row.has(.owner_note) { let _ = out.print(row.owner_note) }` with NO else. This is check-green but the statement-form `when` fails closed at run time when a row lacks owner_note (E_RUNTIME "when fell through"). It was already in HEAD (7cab9bf) and is unrelated to the ingest change; on an EMPTY db (gate 4) the loop body never runs so it is latent. A populated db (any row without owner_note) trips it. The correct fix is the spike q3_absent/q3_print shape `when row.has(.owner_note) { ... } else { ... }`; the else must produce a Unit value (Belay has no bare Unit literal, so the cleanest is a no-op effect). Left untouched to keep this lane strictly to the one improvement + gates; documented here for the owner.
+
+--- HOUSING / COMMIT NOTES ---
+.gitignore gains `.belay-secrets` (no trailing slash): the store is a regular FILE here (not a dir), so `.belay-secrets/` would not match it; `.belay-secrets` ignores the actual file. The owner's `.belay-audit` is staged as-is (declaration-hash grants for go.sqlite + go.json; no binary_sha256 pins).
+Two commits: (1) M1.2 backend per-table ingest + transcripts + .gitignore + .belay-audit (the instructed file set); (2) tools/gojson table-aware mapper (gate-3 prerequisite; separate M2.5-artifact change).
+
+=== M1.3 status-fix ===
+Repo: <home>/Projects/Personal/belay-indexer, HEAD cdbdb2057f2c2e6dd396291ec6934fce05e1b2ad, git status --porcelain: empty (clean) at lane start.
+Binaries: /tmp/opencode/m1/belay, /tmp/opencode/m25/gojson, /tmp/opencode/m25/belay-db (all present, no rebuild needed).
+Change: backend/records.belay GET /status only — removed the `for row in rows { when row.has(.owner_note) { let _ = out.print(row.owner_note) } }` block, replaced by one rationale comment line; `let rows` binding retained for the records count. No field/route/signature/foreign-declaration edits.
+
+--- GATE 1: belay check --headline backend/records.belay x2 ---
+EXIT1=0 EXIT2=0 HEADLINE_BYTE_IDENTICAL=yes
+headline: backend/records.belay
+  routes: 6 routes, 0 public, 0 public_write — no_route_without_identity: 6 routes, 0 public, 0 public_write, all accounted
+  world: demo — sandboxed gym (virtual filesystem, no network)
+  capabilities: database access (DbRead), print output (PrintCapability)
+  needs: no un-granted authority
+  granted: trusted foreign go.json (granted by .belay-audit), trusted foreign go.sqlite (granted by .belay-audit)
+  laws: 0 laws declared
+  obligations: contract 1, law 0, field-claim-guard 0, runtime 10  [unchanged count; headline byte-identical]
+
+--- GATE 2: belay check backend/records.belay ---
+EXIT=0 decls=25 ok=true (claims: min x3 proven, timeline at_most(10000,...) unproven-trip-count)
+
+--- GATE 3: reader smokes (empty scratch db) ---
+GET /status: StatusDigest{records: 0, links: 0, sessions: 0, latest_date: "none"} EXIT=0
+GET /ask kind=* topic=*: [] EXIT=0
+
+--- GATE 4: populated-row regression (throwaway secrets store, NOT owner's) ---
+Throwaway git repo /tmp/opencode/m13reg with byte-copy of edited backend/records.belay, .belay-audit, fresh `secretsinit-bin` store and own passphrase (0600). Foreign mappings: --foreign go.sqlite=/tmp/opencode/m25/belay-db --foreign go.json=/tmp/opencode/m25/gojson, --db-path /tmp/opencode/m13reg/reg.db, --secrets-key-file /tmp/opencode/m13reg/.passphrase.
+POST /ingest --param table=records --param record='{"table":"records","key":"projects/agent-records-indexer/README.md#seed#record","kind":"note","topic":"agent-records-indexer","date":"2026-12-25","author":"ada","text":"INDEX, dont replace","source_path":"projects/agent-records-indexer/README.md","summary":"seed note"}' :
+  Row{author: "ada", date: "2026-12-25", id: 1, key: "projects/agent-records-indexer/README.md#seed#record", kind: "note", org: ., owner: ., source_path: "projects/agent-records-indexer/README.md", summary: "seed note", text: "INDEX, dont replace", topic: "agent-records-indexer"}
+  EXIT=0
+GET /status on the populated db:
+  StatusDigest{records: 1, links: 0, sessions: 0, latest_date: "2026-12-25"}
+  EXIT=0
+BEFORE/AFTER PROOF: running HEAD (cdbdb20) backend/records.belay against the same populated reg.db (via /tmp/opencode/m13pre) gives
+  {"id":"E_RUNTIME-1","code":"E_RUNTIME","line":216,"col":5,"message":"when fell through — add an else branch"} EXIT=4
+so the deletion closes the exact latent trap.

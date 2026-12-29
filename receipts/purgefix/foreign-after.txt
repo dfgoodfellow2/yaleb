@@ -1,0 +1,4 @@
+99:#       `foreign trusted go.sqlite` with that exact grant so the child is hash-pinned).
+101:#      (declared here as `foreign trusted go.json`; needs --foreign mapping
+150:foreign trusted go.sqlite
+155:foreign trusted go.json

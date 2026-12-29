@@ -1,0 +1,15 @@
+
+Recall build (applied)
+
+  Records: 2606 (2606 ingested)
+  Links: 400 (400 ingested)
+  Sessions: 258 (258 ingested)
+
+Semantic-equality compare (V-2)
+
+  Records: matched 2606, missing 0, extra 0, changed 0
+  Links: expected 400, actual 400
+  Sessions: expected 258, actual 258
+
+  ✓ db matches the vault (0 changed / 0 extra; convergence verified).
+APPLY2_EXIT=0

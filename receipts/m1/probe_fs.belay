@@ -1,0 +1,25 @@
+module probe_fs exposing ()
+
+rows Records {
+  key: String key
+  kind: String
+  topic: String
+}
+
+role Builder
+scope BuilderRows(id: Int) for Builder kind admin
+
+foreign fs (path: String) -> String
+
+fn fold(path: String) -> List<String>
+{
+  let raw = fs(path)
+  raw.split("\n")
+}
+
+route POST /ingest
+  (p: Principal<Builder, Write>) -> Int
+{
+  let lines = fold("data/records.jsonl")
+  lines.len()
+}

@@ -1,0 +1,23 @@
+GATE4_START 2026-12-28T02:40:50Z
+config: <home>/Projects/Personal/belay-indexer/config.json
+
+Recall build (applied)
+
+  Records: 2647 (2647 ingested, 6 calls)
+  Links: 400 (400 ingested, 1 call)
+  Sessions: 263 (263 ingested, 1 call)
+  Purged: 0 keys (0 calls)
+  Fuel: 1424000 steps (auto: 100000 + 400 × 3310)
+  Atomic swap: <home>/Projects/Personal/belay-indexer/data/index-build.db → <home>/Projects/Personal/belay-indexer/data/index.db (built at 2026-12-28T02:41:08.801Z)
+  Wall-clock: 17.96 s (8 batch calls: ingest 12.20 s, purge 0.00 s)
+
+Semantic-equality compare (V-2)
+
+  Records: matched 2647, missing 0, extra 0, changed 0
+  Links: matched 400, missing 0, extra 0, changed 0
+  Sessions: matched 263, missing 0, extra 0, changed 0
+
+  ✓ db matches the vault (0 changed / 0 extra; convergence verified).
+GATE4_EXIT=0
+GATE4_WALL=18.306s
+GATE4_DONE 2026-12-28T02:41:08Z

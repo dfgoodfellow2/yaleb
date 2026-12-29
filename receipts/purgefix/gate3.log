@@ -1,0 +1,26 @@
+GATE3_START 2026-12-28T02:37:00Z
+=== phase A: batched ingest on empty db (3 body-file calls) ===
+PHASE_A_EXIT=0
+PHASE_A_WALL=3.093s
+=== phase B: drop a subset of keys from the extraction, re-apply (purge) ===
+REMOVED_VAULT_NOTE projects/demo/multi-section.md (4 section keys)
+PHASE_B_EXIT=0
+PHASE_B_WALL=3.625s
+=== summaries ===
+PHASE_A exit=0 wallMs=2956.79 fuel=108800 (auto) calls=3 (ingest=3, purge=0) ingested= {'records': 19, 'links': 2, 'sessions': 1} purged= 0 purgedKeys= {'records': 0, 'links': 0, 'sessions': 0} convergence= {'clean': True, 'verified': True, 'changed': 0, 'extra': 0, 'missing': 0, 'linksExtra': 0, 'sessionsExtra': 0}
+    POST /ingest/records 115535 B 234.4 ms
+    POST /ingest/links 389 B 171.0 ms
+    POST /ingest/sessions 381 B 168.5 ms
+PHASE_B exit=0 wallMs=3532.66 fuel=107200 (auto) calls=4 (ingest=3, purge=1) ingested= {'records': 15, 'links': 2, 'sessions': 1} purged= 4 purgedKeys= {'records': 4, 'links': 0, 'sessions': 0} convergence= {'clean': True, 'verified': True, 'changed': 0, 'extra': 0, 'missing': 0, 'linksExtra': 0, 'sessionsExtra': 0}
+    POST /ingest/records 114107 B 210.7 ms
+    POST /ingest/links 389 B 178.1 ms
+    POST /ingest/sessions 381 B 171.4 ms
+    POST /purge/records 229 B 162.8 ms
+=== direct backend verification (purged gone, others intact) ===
+-- status --
+StatusDigest{records: 15, links: 2, sessions: 1, latest_date: "2026-01-08"}
+-- ask * keys --
+ASK_KEY_COUNT 15
+MULTI_SECTION_KEYS_REMAINING 0
+FIRST_KEYS ['projects/demo/alpha.md#alpha-note#project', 'projects/demo/oversized.md#heavy-subsection#part-1#reference', 'projects/demo/oversized.md#heavy-subsection#part-10#reference']
+GATE3_DONE 2026-12-28T02:37:07Z

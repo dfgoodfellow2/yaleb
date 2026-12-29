@@ -1,0 +1,48 @@
+R13+R14 adoption gates — wall-clocks and verdicts (2026-12-27)
+Binaries: /tmp/opencode/r1314/{belay,belay-db} — git archive build from belay main @ af584f4 (never the working tree).
+Consumer: backend/records.belay (indexer @ b96d652 working tree), Obsidian-cli @ ae4d4e7 working tree.
+
+Gate 1 (belay check --headline backend/records.belay x2): PASS
+  run1 == run2 byte-identical (535 B, sha256 7e1570e89d44a6627bceef3c3c57b0e42964966c9a4edc060ec85011c75ba425)
+  17 routes, 0 public, 0 public_write — no_route_without_identity all accounted; world: demo.
+  handoff timings: 0.0278 s / 0.0212 s.
+Gate 2 (belay check backend/records.belay): PASS
+  50 decls, ok=true, 935 B (sha256 33408c62ce6698e5652e4f498b0c9ba9be577e2b994eecc22fe2c2b92d5e66ea).
+  handoff timing: 0.0215 s.
+Gate 6 (belay @ af584f4 regression): PASS — 54 tests (handoff); verbs.json (116 verbs) includes
+  db.delete_for_key(p, key | List<key>) and collection-form db.upsert_for(p, Row | List<Row>).
+
+Gate 3 (hermetic e2e: obsidian recall build --config /tmp/opencode/r1314/rig/config.json --apply --json): PASS
+  gate3-apply.json: wallMs 2014.83 (2.111 s incl. shell/harness), 3 body-file calls,
+  ingestWallMs 567.94, 23 records / 4 links / 1 sessions, convergence clean=true (0 changed/extra/missing).
+
+Gate 4 (three-table tombstone proofs, tombstone-proof.log): PASS
+  records: POST /purge/records 1 key -> 1 (19 -> 18); GET /ask '*' confirms key absent, 18 intact.
+  links:   POST /purge/links 1 key -> 1; then 3 requested keys (1 held + 2 absent) -> 1 (bulk delete intersects held rows).
+  sessions: POST /purge/sessions 1 key + 1 absent -> 1; idempotent repeat -> 0 (no error).
+  final GET /status: records 18, links 0, sessions 0; GET /links and GET /sessions confirm empty.
+
+Gate 5 (real-vault regate, temp config /tmp/opencode/r1314/config.json): PASS
+  belay_bin -> /tmp/opencode/r1314/belay, belay_db_bin -> /tmp/opencode/r1314/belay-db
+  (recall.js config supports both keys; ensureBinaries uses them directly and builds only gojson under data/bin/).
+  Stale ~/.local/bin/belay NOT used. Real brain_root, program, and belay_secrets_key_file preserved.
+
+  First apply (apply-real-churn.json): vault had churned since prior build (ledger positional-anchor shift).
+    2633 records / 400 links / 261 sessions ingested in 8 body-file calls (6 records chunks ~5.7 MiB:
+    1047487, 1048147, 1044260, 1030457, 1047551, 656444 B; links 104331 B; sessions 106201 B)
+    + 1 purge call (POST /purge/records, 2 extra keys -> purged 2) = 9 calls; wall 18.607 s (shell 19.111 s).
+    Drift semantics spot-check: records changed 209 / missing 8 / extra 2 (extra purged),
+    links 0/0/0, sessions 0/0/0; changed is fatal -> exit 1 per ratified model.
+    Post-ingest convergence verified=true: records 2633/2633, links 400/400, sessions 261/261, 0 diff.
+
+  Second apply (apply-real-clean.json) on the converged db: exit 0, drift 0 changed / 0 missing / 0 extra
+    on all three tables, verify clean=true on all three tables.
+    8 body-file calls (0 purge calls); wall 16.081 s in-process / 16.397 s shell.
+    Baseline: 21 s / 52 argv-bound ~120 KiB calls -> 16.40 s / 8 calls (6 body-file calls for the ~5.7 MiB records stream).
+
+Friction carried forward:
+  - R13 bulk delete denies absent keys -> intersect requested keys with held rows (present_keys) before delete_for_key(hits).
+  - let/when accumulation quirks in Belay (branch result bound via a typed let + when expression).
+  - pty secrets passphrase mismatch on headless init -> use --secrets-key-file with 0600 key file.
+  - baseDir secrets resolution: cwd/configDir matters for trusted foreign grant boundary (no repo root = refusal).
+  - --world demo + absolute --db-path for hermetic runs; body-file path must be readable within cwd-only confinement.

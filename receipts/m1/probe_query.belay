@@ -1,0 +1,71 @@
+module probe_query exposing ()
+
+rows Records {
+  key: String key
+  kind: String
+  topic: String
+  date: String
+  author: String
+  text: String
+  source_path: String
+  summary: String?
+  owner_note: Secret<String>?
+}
+
+rows Links {
+  key: String key
+  from_path: String
+  to_path: String
+  rel: String
+}
+
+rows Sessions {
+  key: String key
+  agent: String
+  date: String
+  summary: String
+  source_path: String
+}
+
+role Reader
+scope ReaderRows(id: Int) for Reader kind org
+
+type RelatedDigest {
+  links: List<String>
+  records: List<String>
+}
+
+route GET /ask
+  (p: Principal<Reader>, kind: Tainted<String>, topic: Tainted<String>) -> List<Row>
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  [r for r in rows where (kind == "*" or r.kind == kind) and (topic == "*" or r.topic == topic)]
+}
+
+route GET /related
+  (p: Principal<Reader>, from_path: Tainted<String>) -> RelatedDigest
+{
+  let links: List<Row> = Links.scoped(p).rows()
+  let recs: List<Row> = Records.scoped(p).rows()
+  let matched_links: List<String> = [l.from_path ++ "#" ++ l.to_path ++ "#" ++ l.rel for l in links where l.from_path == from_path or l.to_path == from_path]
+  let matched_recs: List<String> = [r.key for r in recs where r.source_path == from_path]
+  RelatedDigest(links: matched_links, records: matched_recs)
+}
+
+route GET /timeline
+  (p: Principal<Reader>, topic: Tainted<String>, out: PrintCapability) -> List<String>
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  let sessions: List<Row> = Sessions.scoped(p).rows()
+  let rec_entries: List<String> = [r.date ++ "|" ++ r.key for r in rows where r.topic == topic]
+  let sess_entries: List<String> = [s.date ++ "|" ++ s.key for s in sessions where s.source_path == topic]
+  let entries: List<String> = rec_entries.concat(sess_entries).sort()
+  for i in 0..min(entries.len(), 10000) at_most(10000) {
+    let e = entries.get(i)
+    dispatch e on Result {
+      when ok(v) { let _ = out.print(v) }
+      when err(err) { let _ = out.print(err) }
+    }
+  }
+  entries
+}

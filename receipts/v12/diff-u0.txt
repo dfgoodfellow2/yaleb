@@ -1,0 +1,32 @@
+diff --git a/backend/records.belay b/backend/records.belay
+index b48c825..86057e1 100644
+--- a/backend/records.belay
++++ b/backend/records.belay
+@@ -352,0 +353,27 @@ route GET /search
++
++# GET /topics — Reader. The discoverability digest (v1.2): per-kind and
++# per-topic record counts plus the link/session totals, so a consumer never has
++# to guess which kinds and topics exist before running ask/timeline/brief (the
++# second consumer's "empty ask/timeline" gap). `count_by(.field)` is the fused
++# group aggregate, Int-valued by construction (counts are Int), sorted keys —
++# one aggregate each over the scoped Records view; links/sessions are plain
++# per-table counts. All four numbers fit the default fuel budget (the same
++# single-pass walk shape as /brief, no sort needed).
++type TopicsDigest {
++  kinds: Map<String, Int>
++  topics: Map<String, Int>
++  links: Int
++  sessions: Int
++}
++
++route GET /topics
++  (p: Principal<Reader>) -> TopicsDigest
++{
++  let rec = Records.scoped(p)
++  TopicsDigest(
++    kinds: rec.count_by(.kind),
++    topics: rec.count_by(.topic),
++    links: Links.scoped(p).count(),
++    sessions: Sessions.scoped(p).count()
++  )
++}

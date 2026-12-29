@@ -1,0 +1,162 @@
+{
+  "applied": true,
+  "swapped": true,
+  "db": "/tmp/opencode/purgefix/rig/data/index.db",
+  "staging_db": "/tmp/opencode/purgefix/rig/data/index-build.db",
+  "built_at": "2026-12-28T02:37:03.320Z",
+  "marker": "/tmp/opencode/purgefix/rig/data/last-build",
+  "counts": {
+    "records": 19,
+    "links": 2,
+    "sessions": 1
+  },
+  "fuel": {
+    "computed": 108800,
+    "source": "auto"
+  },
+  "jsonl": {
+    "records": "/tmp/opencode/purgefix/rig/data/records.jsonl",
+    "links": "/tmp/opencode/purgefix/rig/data/links.jsonl",
+    "sessions": "/tmp/opencode/purgefix/rig/data/sessions.jsonl"
+  },
+  "ingested": {
+    "records": 19,
+    "links": 2,
+    "sessions": 1
+  },
+  "purged": 0,
+  "purgedKeys": {
+    "records": [],
+    "links": [],
+    "sessions": []
+  },
+  "batched": {
+    "calls": 3,
+    "ingestCalls": 3,
+    "purgeCalls": 0,
+    "chunks": {
+      "records": 1,
+      "links": 1,
+      "sessions": 1,
+      "purge": 0,
+      "purgeRecords": 0,
+      "purgeLinks": 0,
+      "purgeSessions": 0
+    },
+    "ingestWallMs": 574.0174770000003,
+    "purgeWallMs": 0,
+    "bodyWallMs": 574.0174770000003,
+    "callWallMs": [
+      {
+        "route": "POST /ingest/records",
+        "bodyBytes": 115535,
+        "wallMs": 234.44446200000016
+      },
+      {
+        "route": "POST /ingest/links",
+        "bodyBytes": 389,
+        "wallMs": 171.0230570000001
+      },
+      {
+        "route": "POST /ingest/sessions",
+        "bodyBytes": 381,
+        "wallMs": 168.54995800000006
+      }
+    ]
+  },
+  "wallMs": 2956.786028,
+  "convergence": {
+    "clean": true,
+    "verified": true,
+    "changed": 0,
+    "extra": 0,
+    "missing": 0,
+    "linksExtra": 0,
+    "sessionsExtra": 0
+  },
+  "binaries": {
+    "belay": "/tmp/opencode/r1314/belay",
+    "belayDb": "/tmp/opencode/r1314/belay-db",
+    "gojson": "/tmp/opencode/purgefix/rig/data/bin/gojson",
+    "builtFresh": [
+      "/tmp/opencode/purgefix/rig/data/bin/gojson"
+    ]
+  },
+  "compare": {
+    "records": {
+      "expected": 19,
+      "actual": 0,
+      "matched": 0,
+      "missing": [
+        "projects/demo/alpha.md#alpha-note#project",
+        "projects/demo/multi-section.md#decisions#project",
+        "projects/demo/multi-section.md#decisions-2#project",
+        "projects/demo/multi-section.md#multi-section-note#project",
+        "projects/demo/multi-section.md#schema-design#project",
+        "projects/demo/oversized.md#heavy-subsection#part-1#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-10#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-11#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-12#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-2#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-3#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-4#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-5#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-6#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-7#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-8#reference",
+        "projects/demo/oversized.md#heavy-subsection#part-9#reference",
+        "projects/demo/oversized.md#light-subsection#reference",
+        "projects/demo/oversized.md#oversized-note#reference"
+      ],
+      "extra": [],
+      "changed": []
+    },
+    "links": {
+      "expected": 2,
+      "actual": 0,
+      "matched": 0,
+      "missing": [
+        "projects/demo/alpha.md#Shared Reference.md#wikilink",
+        "projects/demo/alpha.md#projects/demo/beta.md#wikilink"
+      ],
+      "extra": [],
+      "changed": []
+    },
+    "sessions": {
+      "expected": 1,
+      "actual": 0,
+      "matched": 0,
+      "missing": [
+        "journals/agent-sessions/architecture/2026-01-05-agent-session-demo.md#2026-01-05-agent-session-demo"
+      ],
+      "extra": [],
+      "changed": []
+    },
+    "verifyRecords": {
+      "expected": 19,
+      "actual": 19,
+      "matched": 19,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verifyLinks": {
+      "expected": 2,
+      "actual": 2,
+      "matched": 2,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verifySessions": {
+      "expected": 1,
+      "actual": 1,
+      "matched": 1,
+      "missing": [],
+      "extra": [],
+      "changed": []
+    },
+    "verified": true,
+    "clean": true
+  }
+}

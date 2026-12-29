@@ -1,0 +1,41 @@
+module probe_brief exposing ()
+
+rows Records {
+  key: String key
+  kind: String
+  topic: String
+  date: String
+  author: String
+  text: String
+  source_path: String
+  summary: String?
+  owner_note: Secret<String>?
+}
+
+role Reader
+scope ReaderRows(id: Int) for Reader kind org
+
+type BriefDigest {
+  counts: Map<String, Int>
+  latest_by_topic: List<String>
+}
+
+fn topic_latest(p: Principal<Reader>, topic: String) -> String
+{
+  let rows: List<Row> = Records.scoped(p).rows()
+  let dates: List<String> = [r.date for r in rows where r.topic == topic and is_positive(r.date.len())]
+  let m = dates.max()
+  dispatch m on Result {
+    when ok(d) { d }
+    when err(e) { "none" }
+  }
+}
+
+route GET /brief
+  (p: Principal<Reader>) -> BriefDigest
+{
+  let rec = Records.scoped(p)
+  let counts: Map<String, Int> = rec.count_by(.topic)
+  let latest: List<String> = [k ++ ":" ++ topic_latest(p, k) for k in counts.keys()]
+  BriefDigest(counts: counts, latest_by_topic: latest)
+}

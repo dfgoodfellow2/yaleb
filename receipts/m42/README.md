@@ -1,0 +1,1 @@
+Gate transcript from the M4.2 recall-build gate lane (recovery lane, 2026-12-26), preserved from ephemeral /tmp/opencode/m42/GATES.md. Build evidence (receipts for the M4.2 perspective report), not living docs.

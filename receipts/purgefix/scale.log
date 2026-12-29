@@ -1,0 +1,6 @@
+DB_RECORD_ROWS 2647
+BODY_KEYS 425 BODY_BYTES 37645
+=== fixed program (count_by(.key) + Map.contains intersect, one delete_for_key) ===
+MIN_FUEL_FIXED=2589
+=== baseline HEAD program (quadratic present_keys intersect) ===
+MIN_FUEL_BASELINE=4535522

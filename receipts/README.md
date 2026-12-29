@@ -1,0 +1,3 @@
+# Receipts
+
+Build receipts, one subdirectory per increment: each file is the raw captured output of a gate, check, apply, or proof run for that increment — so every claim in the launch copy traces to a command someone can re-run and compare against, not to a claim about a claim. These were captured in the private working repo and copied here as the classified-safe subset only: the files that recorded real vault content (real note text, real note keys, real topic vocabulary — the contaminated class) are omitted by design and live only in the private working tree; what survives here is the synthetic/demo-run evidence, the wall-clock measurements, and the gate verdicts. Absolute filesystem paths are scrubbed to `<home>`.

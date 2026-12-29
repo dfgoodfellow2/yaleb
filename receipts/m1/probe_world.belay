@@ -1,0 +1,27 @@
+module probe_world exposing ()
+
+world local {
+  fs_root: "./scratch/m1"
+  capability FsCapability: FsRead, FsWrite
+}
+
+rows Records {
+  key: String key
+  kind: String
+}
+
+role Builder
+scope BuilderRows(id: Int) for Builder kind admin
+
+fn fold(fs: FsCapability) -> List<String>
+{
+  let raw = fs.read("records.jsonl")
+  raw.split("\n")
+}
+
+route POST /ingest
+  (p: Principal<Builder, Write>, fs: FsCapability) -> Int
+{
+  let lines = fold(fs)
+  lines.len()
+}

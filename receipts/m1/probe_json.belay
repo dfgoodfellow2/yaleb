@@ -1,0 +1,25 @@
+module probe_json exposing ()
+
+rows Records {
+  key: String key
+  kind: String
+  topic: String
+  date: String
+  author: String
+  text: String
+  source_path: String
+  summary: String?
+  owner_note: Secret<String>?
+}
+
+role Builder
+scope BuilderRows(id: Int) for Builder kind admin
+
+foreign go.json (raw: Tainted<String>) -> Row
+
+route POST /ingest
+  (p: Principal<Builder, Write>, db: DbRead, record: Tainted<String>) -> Result<Row, DbError>
+{
+  let r = go.json(record)
+  db.upsert_for(p, r)
+}

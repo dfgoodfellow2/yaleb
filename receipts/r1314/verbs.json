@@ -1,0 +1,741 @@
+[
+  {
+    "name": "Int.to_str",
+    "signature": "to_str() -\u003e String",
+    "source": "primitive",
+    "family": "Int"
+  },
+  {
+    "name": "Int.to_time_str",
+    "signature": "to_time_str() -\u003e String",
+    "source": "primitive",
+    "family": "Int",
+    "ensures": [
+      "fixed shape `YYYY-MM-DDTHH:MM:SSZ`",
+      "UTC-only (no locale, no host clock)",
+      "total: values outside year 0001-9999 saturate at 0001-01-01T00:00:00Z / 9999-12-31T23:59:59Z",
+      "reverse-parse is deferred (no parse method in this arc)"
+    ]
+  },
+  {
+    "name": "List.avg",
+    "signature": "avg() -\u003e Result\u003cInt, LookupError\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.concat",
+    "signature": "concat(List\u003c$E\u003e) -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.count",
+    "signature": "count() -\u003e Int",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.first",
+    "signature": "first() -\u003e Result\u003c$E, LookupError\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.get",
+    "signature": "get(Int) -\u003e Result\u003c$E, LookupError\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.join",
+    "signature": "join(String) -\u003e String",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.len",
+    "signature": "len() -\u003e Int",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.max",
+    "signature": "max() -\u003e Result\u003c$E, LookupError\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.min",
+    "signature": "min() -\u003e Result\u003c$E, LookupError\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.push",
+    "signature": "push($E) -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.slice",
+    "signature": "slice(Int, Int) -\u003e Result\u003cList\u003c$E\u003e, LookupError\u003e",
+    "source": "primitive",
+    "family": "List",
+    "ensures": [
+      "the [start, start+n) window; n clamps at the remainder",
+      "an out-of-range start (negative, or past the end — there is no window on an empty list) is `Result.err(LookupError.out_of_bounds)`: a data-dependent lookup, not a crash"
+    ]
+  },
+  {
+    "name": "List.sort",
+    "signature": "sort() -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.sort_by",
+    "signature": "sort_by(T -\u003e K) -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List",
+    "ensures": [
+      "the projection is a declared fn spelled by name: `xs.sort_by(byKey)` (first-class fn references are deferred)",
+      "ascending over the KEY's own ordering: Int numeric, String byte-lexicographic, Bool false\u003ctrue, Decimal by value",
+      "stable: elements with equal keys keep their positional order"
+    ]
+  },
+  {
+    "name": "List.sort_by_desc",
+    "signature": "sort_by_desc(T -\u003e K) -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List",
+    "ensures": [
+      "the projection is a declared fn spelled by name (see sort_by)",
+      "descending over the key's own ordering — the mirror of sort_by",
+      "stable: elements with equal keys keep their positional order"
+    ]
+  },
+  {
+    "name": "List.sort_desc",
+    "signature": "sort_desc() -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List",
+    "ensures": [
+      "descending over the element's own ordering: Int numeric, String byte-lexicographic, Bool false\u003ctrue, Decimal by value",
+      "stable: equal elements keep their positional order"
+    ]
+  },
+  {
+    "name": "List.sum",
+    "signature": "sum() -\u003e Int",
+    "source": "primitive",
+    "family": "List"
+  },
+  {
+    "name": "List.tail",
+    "signature": "tail(Int) -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "List",
+    "ensures": [
+      "the LAST n elements; n clamps at the list length (an over-request is the whole list, never an error)",
+      "total: a negative n is the empty list"
+    ]
+  },
+  {
+    "name": "Map.contains",
+    "signature": "contains($K) -\u003e Bool",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Map.get",
+    "signature": "get($K) -\u003e Result\u003c$V, LookupError\u003e",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Map.keys",
+    "signature": "keys() -\u003e List\u003c$K\u003e",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Map.len",
+    "signature": "len() -\u003e Int",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Map.merge",
+    "signature": "merge(Map\u003c$K, $V\u003e) -\u003e Map\u003c$K, $V\u003e",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Map.set",
+    "signature": "set($K, $V) -\u003e Map\u003c$K, $V\u003e",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Map.values",
+    "signature": "values() -\u003e List\u003c$V\u003e",
+    "source": "primitive",
+    "family": "Map"
+  },
+  {
+    "name": "Set.contains",
+    "signature": "contains($E) -\u003e Bool",
+    "source": "primitive",
+    "family": "Set"
+  },
+  {
+    "name": "Set.insert",
+    "signature": "insert($E) -\u003e Set\u003c$E\u003e",
+    "source": "primitive",
+    "family": "Set"
+  },
+  {
+    "name": "Set.len",
+    "signature": "len() -\u003e Int",
+    "source": "primitive",
+    "family": "Set"
+  },
+  {
+    "name": "Set.to_list",
+    "signature": "to_list() -\u003e List\u003c$E\u003e",
+    "source": "primitive",
+    "family": "Set"
+  },
+  {
+    "name": "Set.union",
+    "signature": "union(Set\u003c$E\u003e) -\u003e Set\u003c$E\u003e",
+    "source": "primitive",
+    "family": "Set"
+  },
+  {
+    "name": "String.contains",
+    "signature": "contains(String) -\u003e Bool",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.contains_fold",
+    "signature": "contains_fold(String) -\u003e Bool",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.ends_with",
+    "signature": "ends_with(String) -\u003e Bool",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.html",
+    "signature": "html() -\u003e String",
+    "source": "primitive",
+    "family": "String",
+    "ensures": [
+      "escapes the five metacharacters `\u003c`, `\u003e`, `\u0026`, `\"`, `'` to their entities",
+      "one pass: never double-escapes within a call, so `\u0026amp;` -\u003e `\u0026amp;amp;` (idempotence is visible)",
+      "the taint-consuming escape: a Tainted\u003cString\u003e receiver yields a clean String (the escape IS the decontamination)"
+    ]
+  },
+  {
+    "name": "String.len",
+    "signature": "len() -\u003e Int",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.lower",
+    "signature": "lower() -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.prefix",
+    "signature": "prefix(Int) -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.quote",
+    "signature": "quote() -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.replace",
+    "signature": "replace(String, String) -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.split",
+    "signature": "split(String) -\u003e List\u003cString\u003e",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.starts_with",
+    "signature": "starts_with(String) -\u003e Bool",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.suffix",
+    "signature": "suffix(Int) -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.trim",
+    "signature": "trim() -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "String.upper",
+    "signature": "upper() -\u003e String",
+    "source": "primitive",
+    "family": "String"
+  },
+  {
+    "name": "max",
+    "signature": "max\u003cT: Ordered\u003e(a: T, b: T) -\u003e T",
+    "source": "primitive",
+    "family": "scalar",
+    "ensures": [
+      "`a \u003c= max(a, b)` and `b \u003c= max(a, b)`",
+      "totality: `max(a, b) == a or max(a, b) == b`",
+      "associativity: `max(max(a, b), c) == max(a, max(b, c))`"
+    ]
+  },
+  {
+    "name": "min",
+    "signature": "min\u003cT: Ordered\u003e(a: T, b: T) -\u003e T",
+    "source": "primitive",
+    "family": "scalar",
+    "ensures": [
+      "`min(a, b) \u003c= a` and `min(a, b) \u003c= b`",
+      "totality: `min(a, b) == a or min(a, b) == b`",
+      "associativity: `min(min(a, b), c) == min(a, min(b, c))`"
+    ]
+  },
+  {
+    "name": "divisible_by",
+    "signature": "divisible_by(value: Int, divisor: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "expired",
+    "signature": "expired(now: Int, t: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "in_range",
+    "signature": "in_range(value: Int, lo: Int, hi: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_at_least",
+    "signature": "is_at_least(a: Int, b: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_at_most",
+    "signature": "is_at_most(a: Int, b: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_empty",
+    "signature": "is_empty(value: String) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_equal",
+    "signature": "is_equal(a: Any, b: Any) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_greater_than",
+    "signature": "is_greater_than(a: Int, b: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_less_than",
+    "signature": "is_less_than(a: Int, b: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_negative",
+    "signature": "is_negative(value: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_not_equal",
+    "signature": "is_not_equal(a: Any, b: Any) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_positive",
+    "signature": "is_positive(value: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "is_zero",
+    "signature": "is_zero(value: Int) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "nonempty",
+    "signature": "nonempty(value: String) -\u003e Bool",
+    "source": "base-condition",
+    "family": "base-condition"
+  },
+  {
+    "name": "arena.alloc",
+    "signature": "alloc(sz: Int) -\u003e RegionBuf",
+    "source": "arena",
+    "family": "arena"
+  },
+  {
+    "name": "arena.copy",
+    "signature": "copy(value: T) -\u003e T",
+    "source": "arena",
+    "family": "arena"
+  },
+  {
+    "name": "arena.free_region",
+    "signature": "free_region() -\u003e Unit",
+    "source": "arena",
+    "family": "arena"
+  },
+  {
+    "name": "arena.new",
+    "signature": "new(quota: Int) -\u003e Arena",
+    "source": "arena",
+    "family": "arena"
+  },
+  {
+    "name": "audit.count",
+    "signature": "count() -\u003e Int",
+    "source": "audit",
+    "family": "audit"
+  },
+  {
+    "name": "audit.entries",
+    "signature": "entries() -\u003e List\u003cAuditEntry\u003e",
+    "source": "audit",
+    "family": "audit"
+  },
+  {
+    "name": "audit.record",
+    "signature": "record(event: Atom | String) -\u003e AuditEntry",
+    "source": "audit",
+    "family": "audit"
+  },
+  {
+    "name": "chan.close",
+    "signature": "close(ch: chan\u003cT\u003e) -\u003e Result\u003cUnit, ChanError\u003e",
+    "source": "chan",
+    "family": "chan"
+  },
+  {
+    "name": "chan.new",
+    "signature": "new(capacity: Int) -\u003e chan\u003cT\u003e",
+    "source": "chan",
+    "family": "chan"
+  },
+  {
+    "name": "chan.recv",
+    "signature": "recv(ch: chan\u003cT\u003e) -\u003e Result\u003cT, ChanError\u003e",
+    "source": "chan",
+    "family": "chan"
+  },
+  {
+    "name": "chan.send",
+    "signature": "send(ch: chan\u003cT\u003e, value: T) -\u003e Result\u003cUnit, ChanError\u003e",
+    "source": "chan",
+    "family": "chan"
+  },
+  {
+    "name": "clock.iso",
+    "signature": "iso() -\u003e String",
+    "source": "clock",
+    "family": "clock"
+  },
+  {
+    "name": "clock.now",
+    "signature": "now() -\u003e Int",
+    "source": "clock",
+    "family": "clock"
+  },
+  {
+    "name": "db.avg_by_for",
+    "signature": "avg_by_for(p: Principal\u003cR\u003e, group: Atom, field: Atom) -\u003e Map\u003cString, Int\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.avg_for",
+    "signature": "avg_for(p: Principal\u003cR\u003e, field: Atom) -\u003e Result\u003cInt, LookupError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.count",
+    "signature": "count() -\u003e Int",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.count_by_for",
+    "signature": "count_by_for(p: Principal\u003cR\u003e, group: Atom) -\u003e Map\u003cString, Int\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.count_for",
+    "signature": "count_for(p: Principal\u003cR\u003e) -\u003e Int",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.delete_for",
+    "signature": "delete_for(p: Principal\u003cR, Write\u003e, id: Int) -\u003e Result\u003cUnit, DbError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.delete_for_key",
+    "signature": "delete_for_key(p: Principal\u003cR, Write\u003e, key | List\u003ckey\u003e) -\u003e Result\u003cUnit, DbError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.insert_for",
+    "signature": "insert_for(p: Principal\u003cR, Write\u003e, row: Row | List\u003cRow\u003e) -\u003e Result\u003cRow | List\u003cRow\u003e, DbError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.max_by_for",
+    "signature": "max_by_for(p: Principal\u003cR\u003e, group: Atom, field: Atom) -\u003e Map\u003cString, Int | String\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.max_for",
+    "signature": "max_for(p: Principal\u003cR\u003e, field: Atom) -\u003e Result\u003cInt | String, LookupError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.min_by_for",
+    "signature": "min_by_for(p: Principal\u003cR\u003e, group: Atom, field: Atom) -\u003e Map\u003cString, Int | String\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.min_for",
+    "signature": "min_for(p: Principal\u003cR\u003e, field: Atom) -\u003e Result\u003cInt | String, LookupError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.row",
+    "signature": "row(id: Int) -\u003e Row",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.row_for",
+    "signature": "row_for(p: Principal\u003cR\u003e, id: Int) -\u003e Result\u003cRow, LookupError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.row_for_key",
+    "signature": "row_for_key(p: Principal\u003cR\u003e, key) -\u003e Result\u003cRow, DbError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.rows",
+    "signature": "rows() -\u003e List\u003cRow\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.rows_for",
+    "signature": "rows_for(p: Principal\u003cR\u003e) -\u003e List\u003cRow\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.scoped",
+    "signature": "scoped(p: Principal\u003cR\u003e) -\u003e DbScope\u003cR\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.sum_by_for",
+    "signature": "sum_by_for(p: Principal\u003cR\u003e, group: Atom, field: Atom) -\u003e Map\u003cString, Int\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.sum_for",
+    "signature": "sum_for(p: Principal\u003cR\u003e, field: Atom) -\u003e Int",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.update_for",
+    "signature": "update_for(p: Principal\u003cR, Write\u003e, id: Int, row: Row) -\u003e Result\u003cRow, DbError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "db.upsert_for",
+    "signature": "upsert_for(p: Principal\u003cR, Write\u003e, row: Row | List\u003cRow\u003e) -\u003e Result\u003cRow | List\u003cRow\u003e, DbError\u003e",
+    "source": "db",
+    "family": "db"
+  },
+  {
+    "name": "fs.delete",
+    "signature": "delete(path: String) -\u003e Unit",
+    "source": "fs",
+    "family": "fs"
+  },
+  {
+    "name": "fs.exists",
+    "signature": "exists(path: String) -\u003e Bool",
+    "source": "fs",
+    "family": "fs"
+  },
+  {
+    "name": "fs.list",
+    "signature": "list(path: String) -\u003e List\u003cString\u003e",
+    "source": "fs",
+    "family": "fs"
+  },
+  {
+    "name": "fs.read",
+    "signature": "read(path: String) -\u003e String",
+    "source": "fs",
+    "family": "fs"
+  },
+  {
+    "name": "fs.write",
+    "signature": "write(path: String, content: String) -\u003e FsNode",
+    "source": "fs",
+    "family": "fs"
+  },
+  {
+    "name": "identity.bind",
+    "signature": "bind(email, device_secret) -\u003e Result\u003cPrincipal\u003cR\u003e, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.login",
+    "signature": "login(p: Principal\u003cR\u003e) -\u003e Result\u003cSession\u003cR\u003e, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.logout",
+    "signature": "logout(session) -\u003e Result\u003cUnit, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.principal",
+    "signature": "principal(session) -\u003e Result\u003cPrincipal\u003cR\u003e, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.revoke_all",
+    "signature": "revoke_all(p: Principal\u003cR\u003e) -\u003e Result\u003cInt, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.revoke_lineage",
+    "signature": "revoke_lineage(session) -\u003e Result\u003cInt, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.verify",
+    "signature": "verify(email, secret) -\u003e Result\u003cPrincipal\u003cR\u003e, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "identity.verify_csrf",
+    "signature": "verify_csrf(session, token) -\u003e Result\u003cSession\u003cR, Write\u003e, AuthError\u003e",
+    "source": "identity",
+    "family": "identity"
+  },
+  {
+    "name": "print.print",
+    "signature": "print(value) -\u003e Unit",
+    "source": "print",
+    "family": "print"
+  },
+  {
+    "name": "print.write",
+    "signature": "write(value) -\u003e Unit",
+    "source": "print",
+    "family": "print"
+  },
+  {
+    "name": "random.int",
+    "signature": "int(max: Int) -\u003e Int",
+    "source": "random",
+    "family": "random"
+  },
+  {
+    "name": "random.next",
+    "signature": "next() -\u003e Int",
+    "source": "random",
+    "family": "random"
+  },
+  {
+    "name": "spawn.poll",
+    "signature": "poll(t: task) -\u003e TaskStatus",
+    "source": "spawn",
+    "family": "spawn"
+  },
+  {
+    "name": "spawn.spawn",
+    "signature": "spawn(name: String, args...) -\u003e task",
+    "source": "spawn",
+    "family": "spawn"
+  },
+  {
+    "name": "time.now",
+    "signature": "now() -\u003e Int",
+    "source": "time",
+    "family": "time"
+  }
+]
